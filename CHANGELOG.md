@@ -13,6 +13,7 @@ All notable changes to nbview. Dates are when the release’s last change landed
 - **Per-cell collapse/expand and Jupyter cell metadata.** Clicking any `In [n]:` or output prompt collapses or expands that cell’s code or outputs in place, and author metadata (`metadata.collapsed`, `metadata.jupyter.source_hidden`, `metadata.jupyter.outputs_hidden`, and `hide-input`/`hide-output` tags) is honored on open while keeping Find, print and HTML exports clean.
 - **Multi-notebook gist support.** Gists containing multiple `.ipynb` files now render in place with a file switcher tab bar (`#/gist/{id}/{file}`) and gist breadcrumbs instead of redirecting to raw URLs, and pinned gist revisions (`#/gist/{id}/{rev}` and `#/gist/{id}/{rev}/{file}`) work directly.
 - **Smarter embeds.** `/embed/...` now accepts `?cells=2-5`, `?hide-code=1`, `?hide-outputs=1` and `?theme=light|dark`, posts `{ type: 'nbview:height', height }` to the parent page for auto-resizing, stamps `embed-boot.js?v=...`, and exposes interactive option controls in the **Embed** dialog.
+- **Branch picker in Compare dialog.** Opening **Compare** on a GitHub notebook now lists the repository’s other branches as clickable pills below the version field, sharing the session cache with the breadcrumb switcher.
 
 ## [0.14.0] - 2026-11-27
 

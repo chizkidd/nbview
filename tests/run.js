@@ -2333,6 +2333,35 @@ test('smarter embeds: dialog updates snippet options live, and embed mode filter
   });
 });
 
+test('compare dialog: branch picker lists other branches and clicking one fills and compares', () => {
+  const branches = [{ name: 'main' }, { name: 'experiment' }, { name: 'ablation' }];
+  return run({
+    hash: '#/github/o/r/blob/main/t.ipynb', settle: 400,
+    raw: u => {
+      if (u.includes('/main/')) return { body: JSON.stringify(oldNb) };
+      if (u.includes('/experiment/')) return { body: JSON.stringify(newNb) };
+      return null;
+    },
+    api: u => {
+      if (/\/branches/.test(u)) return { body: branches };
+      if (/\/commits/.test(u)) return { body: [] };
+      if (/\/repos\/o\/r$/.test(u.split('?')[0])) return { body: { default_branch: 'main' } };
+      return null;
+    },
+  }, async ({ page }) => {
+    await page.click('#compare-btn');
+    await page.waitForSelector('#compare-branches:not([hidden]) .branch-pill');
+    const pills = await page.evaluate(() => [...document.querySelectorAll('#compare-branches .branch-pill')].map(b => b.textContent));
+    assert(pills.join(' ') === 'experiment ablation', pills);
+
+    await page.locator('#compare-branches .branch-pill', { hasText: 'experiment' }).click();
+    assert(await page.inputValue('#compare-base') === 'experiment', 'branch pill did not fill #compare-base');
+    await page.click('#compare-form button[type="submit"]');
+    await page.waitForSelector('.diffview');
+    assert(await page.evaluate(() => /2 modified/.test(document.querySelector('#d-summary').textContent)), 'branch diff failed');
+  });
+});
+
 /* ---------- harness ---------- */
 
 // If the injected faces stop reaching a page, text lays out with no glyph metrics: every line box collapses and a dozen

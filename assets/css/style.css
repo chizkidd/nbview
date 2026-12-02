@@ -674,6 +674,9 @@ html[data-embed] main { padding-top: 0.5rem; }
 .muted { color: var(--muted); }
 #compare-dialog { width: min(34rem, 94vw); }
 #compare-dialog label { display: block; font: 13px var(--mono); margin: 0.6rem 0 0.35rem; }
+.compare-branches { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.45rem; max-height: 5.5rem; overflow-y: auto; }
+.compare-branches[hidden] { display: none; }
+.branch-pill { font-size: 12px; padding: 0.2rem 0.55rem; }
 .commit-list { max-height: 14rem; overflow-y: auto; margin-top: 0.6rem; display: flex; flex-direction: column; }
 .commit-item { font: 12px var(--mono); text-align: left; background: none; color: var(--ink); border: 0; border-radius: 3px; padding: 0.4rem 0.5rem; cursor: pointer; white-space: pre-wrap; overflow-wrap: anywhere; }
 .commit-item:hover, .commit-item:focus-visible { background: var(--code-bg); }
