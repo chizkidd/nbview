@@ -26,7 +26,7 @@
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta name="theme-color" content="#2D52CF">
   <meta name="apple-mobile-web-app-title" content="nbview">
-  <link rel="stylesheet" href="assets/css/style.css?v=9914c47f">
+  <link rel="stylesheet" href="assets/css/style.css?v=96a6285e">
   <script src="assets/js/theme.js?v=5331cfe1"></script>
 </head>
 <body class="is-home">
@@ -85,6 +85,7 @@
       <p>Compare <code id="compare-file"></code> at <code id="compare-head"></code> with another version of it, or with a different notebook.</p>
       <label for="compare-base" id="compare-base-label">Another version (branch, tag or commit)</label>
       <input id="compare-base" type="text" placeholder="main, v1.0 or a commit" autocomplete="off" spellcheck="false">
+      <div id="compare-branches" class="compare-branches" role="group" aria-label="Branches" hidden></div>
       <label for="compare-filter">Filter these commits by message, author or date</label>
       <input id="compare-filter" type="search" placeholder="e.g. tidy, Ada, 2026-01" autocomplete="off" spellcheck="false">
       <p id="compare-count" class="compare-count" aria-live="polite" hidden></p>
@@ -156,6 +157,6 @@
   <script defer src="assets/vendor/purify.min.js?v=c2b28807"></script>
   <script defer src="assets/js/export.js?v=1f6e364b"></script>
   <script defer src="assets/js/diff.js?v=e10ad741"></script>
-  <script defer src="assets/js/app.js?v=f88f9f41"></script>
+  <script defer src="assets/js/app.js?v=5171eb2e"></script>
 </body>
 </html>

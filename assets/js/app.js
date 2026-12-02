@@ -3946,6 +3946,7 @@
   // Compare dialog: choose the version to compare the open notebook with.
   const cmpDlg = document.getElementById('compare-dialog');
   const cmpBase = document.getElementById('compare-base');
+  const cmpBranches = document.getElementById('compare-branches');
   const cmpOther = document.getElementById('compare-other');
   const cmpList = document.getElementById('compare-commits');
   const cmpErr = document.getElementById('compare-error');
@@ -3975,6 +3976,8 @@
     cmpMore.hidden = true;
     cmpMore.disabled = false;
     cmpBase.value = '';
+    cmpBranches.replaceChildren();
+    cmpBranches.hidden = true;
     cmpOther.value = '';
     cmpFilter.value = '';
     cmpCount.hidden = true;
@@ -4000,6 +4003,28 @@
           cmpDefault.hidden = false;
         })
         .catch(() => { /* no shortcut without the answer; typing a branch still works */ });
+      gh(`/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/branches?per_page=100`)
+        .then((list) => {
+          if (cmpCtx !== c || !cmpDlg.open || !Array.isArray(list)) return;
+          const names = list.map(b => b && b.name).filter(n => typeof n === 'string' && n && n !== c.ref);
+          if (!names.length) return;
+          cmpBranches.replaceChildren(...names.map(name => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn branch-pill';
+            b.textContent = name;
+            b.setAttribute('aria-pressed', String(cmpBase.value.trim() === name));
+            b.addEventListener('click', () => {
+              cmpBase.value = name;
+              for (const x of cmpBranches.querySelectorAll('.branch-pill')) x.setAttribute('aria-pressed', String(x === b));
+              for (const x of cmpList.querySelectorAll('.commit-item')) x.setAttribute('aria-pressed', 'false');
+              cmpBase.focus();
+            });
+            return b;
+          }));
+          cmpBranches.hidden = false;
+        })
+        .catch(() => { /* branches are optional; typing a branch still works */ });
     }
   }
 
@@ -4041,6 +4066,7 @@
         b.addEventListener('click', () => {
           cmpBase.value = it.sha;
           for (const other of cmpList.querySelectorAll('.commit-item')) other.setAttribute('aria-pressed', String(other === b));
+          for (const other of cmpBranches.querySelectorAll('.branch-pill')) other.setAttribute('aria-pressed', 'false');
           cmpBase.focus();
         });
         const row = document.createElement('div');
