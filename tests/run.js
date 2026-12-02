@@ -2362,6 +2362,30 @@ test('compare dialog: branch picker lists other branches and clicking one fills 
   });
 });
 
+test('slash branch names: pasted GitHub URLs open and compare against branches with slashes (including private repos)', () => {
+  const branches = [{ name: 'main' }, { name: 'feat/cross-gpu-infra' }];
+  return run({
+    hash: '#/github/o/r/blob/main/nb.ipynb', settle: 400,
+    init: `localStorage.setItem('nbv.token', JSON.stringify('ghp_testtoken'))`,
+    raw: () => ({ status: 404 }),
+    api: u => {
+      if (/\/branches/.test(u)) return { body: branches };
+      if (/\/commits/.test(u)) return { body: [] };
+      if (/\/repos\/o\/r$/.test(u.split('?')[0])) return { body: { default_branch: 'main' } };
+      if (/\/contents\/nb\.ipynb\?ref=main$/.test(u)) return { body: JSON.stringify(oldNb) };
+      if (/\/contents\/cross-gpu-infra\/nb\.ipynb\?ref=feat$/.test(u)) return { status: 404, body: { message: 'Not Found' } };
+      if (/\/contents\/nb\.ipynb\?ref=feat%2Fcross-gpu-infra$/.test(u)) return { body: JSON.stringify(newNb) };
+      return null;
+    },
+  }, async ({ page }) => {
+    await page.click('#compare-btn');
+    await page.fill('#compare-other', 'https://github.com/o/r/blob/feat/cross-gpu-infra/nb.ipynb');
+    await page.click('#compare-form button[type="submit"]');
+    await page.waitForSelector('.diffview');
+    assert(await page.evaluate(() => /2 modified/.test(document.querySelector('#d-summary').textContent)), 'slash-branch compare failed');
+  });
+});
+
 /* ---------- harness ---------- */
 
 // If the injected faces stop reaching a page, text lays out with no glyph metrics: every line box collapses and a dozen

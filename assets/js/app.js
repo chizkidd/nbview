@@ -278,7 +278,7 @@
   // quota. If that 404s and a token is saved, the file is retried through the Contents API: the raw host refuses CORS
   // preflights that carry an Authorization header, so the API is the only way to read a private repo from a page.
   // Returns { text } or { status, remaining, reset }; only network failures throw.
-  async function githubText(owner, repo, ref, path, signal) {
+  async function githubTextDirect(owner, repo, ref, path, signal) {
     const res = await fetch(`${RAW}/${enc(owner)}/${enc(repo)}/${enc(ref)}/${enc(path)}`, { signal });
     if (res.ok) return { text: await res.text() };
 
@@ -297,6 +297,30 @@
       remaining: api.headers.get('x-ratelimit-remaining'),
       reset: Number(api.headers.get('x-ratelimit-reset') || 0) * 1000,
     };
+  }
+
+  async function githubText(owner, repo, ref, path, signal) {
+    const res = await githubTextDirect(owner, repo, ref, path, signal);
+    if (res.text != null || res.status !== 404 || !path.includes('/')) return res;
+    // A pasted GitHub URL for a branch with "/" (such as feat/cross-gpu-infra) splits into ref="feat" and
+    // path="cross-gpu-infra/...". On 404, check cached repo branches for a longer matching ref and retry.
+    try {
+      const branches = await gh(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`);
+      if (Array.isArray(branches)) {
+        const full = `${ref}/${path}`;
+        const hit = branches
+          .map(b => b && b.name)
+          .filter(n => typeof n === 'string' && n.includes('/') && full.startsWith(n + '/') && n !== ref)
+          .sort((a, b) => b.length - a.length)[0];
+        if (hit) {
+          const realPath = full.slice(hit.length + 1);
+          const retry = await githubTextDirect(owner, repo, hit, realPath, signal);
+          if (retry.text != null) return { ...retry, ref: hit, path: realPath };
+          return retry;
+        }
+      }
+    } catch { /* keep the original 404 */ }
+    return res;
   }
 
   function crumbs(owner, repo, ref, path, kind = 'tree') {
@@ -963,6 +987,7 @@
       }
       if (!text) {
         if (r.text == null) throw ghTextError(r, 'Notebook not found', `Check the path and branch. ${privateHint}`, { token: true });
+        if (r.ref && r.path) { src.ref = r.ref; src.path = r.path; }
         text = r.text;
       }
     } else {
