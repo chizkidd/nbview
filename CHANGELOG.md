@@ -4,6 +4,10 @@ All notable changes to nbview. Dates are when the release’s last change landed
 
 ## [Unreleased]
 
+### Added
+- **Browser extension for GitHub.** Added a zero-permission Manifest V3 extension in `extension/` (Chrome, Brave, Edge and Firefox 109+) that injects **Open in nbview** on `.ipynb` file pages and **Diff in nbview** on GitHub pull request and branch-compare diffs.
+- **Reusable PR diff GitHub Action.** Added `.github/actions/pr-diff/action.yml` so any repository can automatically post and update a single PR comment with **Diff in nbview** and **View** links for changed `.ipynb` files.
+
 ### Performance
 - **Faster notebook rendering.** Configured DOMPurify once with `RETURN_DOM_FRAGMENT` (eliminating repeated config parsing and double/triple HTML serialization), batched markdown sanitization per chunk, flushed cells in `DocumentFragment` batches with macrotask yields after the first painted frame, skipped `renderMathInElement` on math-free cells, loaded `highlight.min.js` and KaTeX only when a notebook needs them, optimized `pyHighlight` regex tokenization and `outputSize` byte counting, and short-circuited `collapseCR` and `ansiToHtml` when no control characters are present.
 - **Faster Compare diffs and pixel diff.** Deferred cell output line/word diffs in `assets/js/diff.js` behind a memoized lazy getter until **Show output changes** is enabled, short-circuited `lcs()` on disjoint line ranges, skipped redundant regex passes when no `\r` or ANSI escapes are present, and added a `Uint32Array` fast-skip for identical RGBA pixels in `paintPixelDiff`.
