@@ -4,6 +4,11 @@ All notable changes to nbview. Dates are when the release’s last change landed
 
 ## [Unreleased]
 
+### Performance
+- **Faster notebook rendering.** Configured DOMPurify once with `RETURN_DOM_FRAGMENT` (eliminating repeated config parsing and double/triple HTML serialization), batched markdown sanitization per chunk, flushed cells in `DocumentFragment` batches with macrotask yields after the first painted frame, skipped `renderMathInElement` on math-free cells, loaded `highlight.min.js` and KaTeX only when a notebook needs them, optimized `pyHighlight` regex tokenization and `outputSize` byte counting, and short-circuited `collapseCR` and `ansiToHtml` when no control characters are present.
+- **Faster Compare diffs and pixel diff.** Deferred cell output line/word diffs in `assets/js/diff.js` behind a memoized lazy getter until **Show output changes** is enabled, short-circuited `lcs()` on disjoint line ranges, skipped redundant regex passes when no `\r` or ANSI escapes are present, and added a `Uint32Array` fast-skip for identical RGBA pixels in `paintPixelDiff`.
+- **Faster Find in notebook.** Pre-filtered cells by `textContent` and pruned `FIND_SKIP` element subtrees instead of calling `.closest()` on every text node.
+
 ## [0.15.0] - 2026-12-02
 
 Export diffs as standalone HTML, inspect plot changes with a slider or pixel diff, browse saved offline notebooks, switch branches and tags lazily, collapse cells, read multi-notebook gists, and configure embeds.

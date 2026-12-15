@@ -7,8 +7,8 @@
   const MAX_DP = 4000000; // cells in a diff table; bigger inputs fall back to "replace everything"
 
   const join = s => (Array.isArray(s) ? s.join('') : typeof s === 'string' ? s : '');
-  const norm = s => join(s).replace(/\r\n?/g, '\n');
-  const stripAnsi = s => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  const norm = s => { const t = join(s); return t.includes('\r') ? t.replace(/\r\n?/g, '\n') : t; };
+  const stripAnsi = s => (s.includes('\x1b') ? s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '') : s);
 
   // Longest common subsequence over two arrays of comparable keys; returns matched index pairs.
   function lcs(a, b) {
@@ -57,10 +57,14 @@
       const countA = new Map(), posB = new Map();
       for (let i = as; i < ae; i++) countA.set(a[i], (countA.get(a[i]) || 0) + 1);
       for (let j = bs; j < be; j++) posB.set(b[j], posB.has(b[j]) ? -1 : j);
+      let anyCommon = false;
       const anchors = [];
       for (let i = as; i < ae; i++) {
         const j = posB.get(a[i]);
-        if (countA.get(a[i]) === 1 && j !== undefined && j >= 0) anchors.push([i, j]);
+        if (j !== undefined) {
+          anyCommon = true;
+          if (countA.get(a[i]) === 1 && j >= 0) anchors.push([i, j]);
+        }
       }
       if (anchors.length) {
         let ci = as, cj = bs;
@@ -71,7 +75,7 @@
           ci = i + 1; cj = j + 1;
         }
         alignRange(a, ci, ae, b, cj, be, out);
-      } else {
+      } else if (anyCommon) {
         const mid = lcs(a.slice(as, ae), b.slice(bs, be));
         if (mid) for (const [i, j] of mid) out.push([as + i, bs + j]);
       }
@@ -197,7 +201,11 @@
     const parts = [];
     for (const o of outs) {
       if (!o || typeof o !== 'object') continue;
-      if (o.output_type === 'stream') parts.push(stripAnsi(norm(o.text)).replace(/[^\n]*\r/g, ''));
+      if (o.output_type === 'stream') {
+        let t = stripAnsi(join(o.text));
+        if (t.includes('\r')) t = t.replace(/\r\n/g, '\n').replace(/[^\n]*\r/g, '');
+        parts.push(t);
+      }
       else if (o.output_type === 'error') parts.push(stripAnsi(Array.isArray(o.traceback) && o.traceback.length ? o.traceback.join('\n') : `${o.ename || 'Error'}: ${o.evalue || ''}`));
       else if (o.data && typeof o.data === 'object') {
         if (o.data['text/plain'] != null) parts.push(stripAnsi(norm(o.data['text/plain'])));
@@ -265,7 +273,17 @@
     for (const e of out) {
       if (e.kind === 'modified') e.lines = diffLines(e.a.text, e.b.text);
       if (e.a && e.b) e.outputsChanged = e.a.outputs !== e.b.outputs || !sameImages(e.a, e.b);
-      if (e.outputsChanged) e.outputLines = diffLines(e.a.outputs, e.b.outputs);
+      if (e.outputsChanged) {
+        let cached = null;
+        Object.defineProperty(e, 'outputLines', {
+          enumerable: true,
+          configurable: true,
+          get() {
+            if (!cached) cached = diffLines(e.a.outputs, e.b.outputs);
+            return cached;
+          },
+        });
+      }
       // Only a changed cell, or one added or removed, is ever drawn with its images; the rest would otherwise keep
       // every plot of both notebooks alive for as long as the view is open.
       if (e.kind === 'same' && !e.outputsChanged) {

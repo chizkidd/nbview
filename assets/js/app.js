@@ -47,6 +47,9 @@
   const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
   const stale = id => id !== routeId;
   const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const yieldTask = typeof MessageChannel === 'function'
+    ? () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); })
+    : () => new Promise(r => setTimeout(r, 0));
   const isNbName = n => /\.ipynb$/i.test(n);
   const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -750,8 +753,12 @@
     if (readme && readme.download_url) {
       fetch(readme.download_url)
         .then(r => (r.ok ? r.text() : null))
-        .then(md => {
+        .then(async md => {
           if (!md || stale(id)) return;
+          const needHljs = /(?:```|~~~)\s*(?!python|python3|ipython3?|py\b)[a-z]/i.test(md);
+          const needKatex = /\$[\s\S]+\$|\\\(|\\\[|\\begin\{/.test(md);
+          if (needHljs || needKatex) await ensureRenderLibs({ hljs: needHljs, katex: needKatex });
+          if (stale(id)) return;
           const box = document.getElementById('readme');
           box.innerHTML = `<h2 class="readme-title">${esc(readme.name)}</h2><div class="prose"></div>`;
           katexMacros = {};
@@ -1128,15 +1135,18 @@
   }
 
   async function showNotebook(nb, ctx, info, id) {
-    await ensureRenderLibs(); // syntax colors and math load when a notebook opens, not with the home page
-    if (stale(id)) return;
-    if (EMBED) count('embed'); else count('open');
     const { cells, meta } = normalize(nb);
-    const wstate = meta.widgets && meta.widgets['application/vnd.jupyter.widget-state+json'];
-    ctx.widgets = wstate && wstate.state && typeof wstate.state === 'object' ? wstate.state : null;
     const li = meta.language_info || {};
     const ks = meta.kernelspec || {};
     const lang = String(li.name || ks.language || meta.language || 'python').toLowerCase();
+    const needs = notebookNeeds(cells, lang);
+    if (needs.hljs || needs.katex) {
+      await ensureRenderLibs(needs); // load only the vendor bundles this notebook actually uses
+      if (stale(id)) return;
+    }
+    if (EMBED) count('embed'); else count('open');
+    const wstate = meta.widgets && meta.widgets['application/vnd.jupyter.widget-state+json'];
+    ctx.widgets = wstate && wstate.state && typeof wstate.state === 'object' ? wstate.state : null;
     const kernel = ks.display_name || li.name || '';
 
     katexMacros = {};
@@ -1302,28 +1312,43 @@
     setupFind(host, () => current.rendered);
     const embedRange = embedOpts && Array.isArray(embedOpts.cells) ? embedOpts.cells : null;
     try {
-      let frameStart = performance.now();
       const wanted = targetCell;
-      for (let i = 0; i < cells.length; i++) {
+      let firstChunk = true;
+      for (let i = 0; i < cells.length;) {
         if (stale(id)) return;
-        if (embedRange && (i + 1 < embedRange[0] || i + 1 > embedRange[1])) continue;
-        try {
-          const el = renderCell(cells[i], ctx, lang);
-          if (el) {
-            if (cells[i].cell_type === 'code') {
-              const src = join(cells[i].source);
-              if (/\S/.test(src)) addCellCopy(el, i + 1, src);
+        const limit = firstChunk ? 24 : 60;
+        const end = Math.min(cells.length, i + limit);
+        const preMd = batchMarkdown(cells, i, end, embedRange);
+        const frag = document.createDocumentFragment();
+        let wantedEl = null;
+        const chunkStart = performance.now();
+        for (; i < end; i++) {
+          if (stale(id)) return;
+          if (embedRange && (i + 1 < embedRange[0] || i + 1 > embedRange[1])) continue;
+          try {
+            const el = renderCell(cells[i], ctx, lang, preMd && preMd.get(i));
+            if (el) {
+              if (cells[i].cell_type === 'code') {
+                const src = join(cells[i].source);
+                if (/\S/.test(src)) addCellCopy(el, i + 1, src);
+              }
+              if (info.shareable) addCellLink(el, i + 1, ctx);
+              frag.append(el);
+              if (cells[i].cell_type === 'markdown') addHeadings(el);
+              if (i + 1 === wanted) { el.classList.add('cell-target'); wantedEl = el; }
             }
-            if (info.shareable) addCellLink(el, i + 1, ctx);
-            host.append(el);
-            if (cells[i].cell_type === 'markdown') addHeadings(el);
-            if (i + 1 === wanted) { el.classList.add('cell-target'); focusCell(el); }
+          } catch (err) {
+            console.error('Cell failed to render', i, err);
+            frag.append(failedCell(cells[i]));
           }
-        } catch (err) {
-          console.error('Cell failed to render', i, err);
-          host.append(failedCell(cells[i]));
+          if (i + 1 < end && performance.now() - chunkStart > 24) { i++; break; }
         }
-        if (performance.now() - frameStart > 12) { await nextFrame(); frameStart = performance.now(); }
+        host.append(frag);
+        if (wantedEl) focusCell(wantedEl);
+        if (i < cells.length) {
+          await (firstChunk ? nextFrame() : yieldTask());
+          firstChunk = false;
+        }
       }
     } finally { done(); }
     // Rendering above the target can shift it, so go there once more when everything is in.
@@ -1559,18 +1584,26 @@
         if (!seen.has(el)) seen.set(el, el.checkVisibility ? el.checkVisibility() : el.getClientRects().length > 0);
         return seen.get(el);
       };
-      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT, {
-        acceptNode: n => (n.parentElement && !n.parentElement.closest(FIND_SKIP) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
-      });
-      for (let n = walker.nextNode(); n && out.length < MAX_FIND; n = walker.nextNode()) {
-        const text = n.nodeValue;
-        const lower = text.toLowerCase();
-        if (lower.length !== text.length || !lower.includes(q) || !visible(n.parentElement)) continue;
-        for (let i = lower.indexOf(q); i >= 0 && out.length < MAX_FIND; i = lower.indexOf(q, i + q.length)) {
-          const r = document.createRange();
-          r.setStart(n, i);
-          r.setEnd(n, i + q.length);
-          out.push(r);
+      const filter = {
+        acceptNode: n => (n.nodeType === 1
+          ? (n.matches(FIND_SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP)
+          : NodeFilter.FILTER_ACCEPT),
+      };
+      for (const cell of host.children) {
+        if (out.length >= MAX_FIND) break;
+        const raw = cell.textContent;
+        if (!raw || !raw.toLowerCase().includes(q)) continue;
+        const walker = document.createTreeWalker(cell, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
+        for (let n = walker.nextNode(); n && out.length < MAX_FIND; n = walker.nextNode()) {
+          const text = n.nodeValue;
+          const lower = text.toLowerCase();
+          if (lower.length !== text.length || !lower.includes(q) || !visible(n.parentElement)) continue;
+          for (let i = lower.indexOf(q); i >= 0 && out.length < MAX_FIND; i = lower.indexOf(q, i + q.length)) {
+            const r = document.createRange();
+            r.setStart(n, i);
+            r.setEnd(n, i + q.length);
+            out.push(r);
+          }
         }
       }
       return out;
@@ -1761,14 +1794,14 @@
     return d;
   }
 
-  function renderCell(cell, ctx, lang) {
+  function renderCell(cell, ctx, lang, preMd) {
     const sec = document.createElement('section');
     sec.className = `cell cell-${cell.cell_type}`;
 
     if (cell.cell_type === 'markdown') {
       const row = makeRow('', '');
       row.lastChild.classList.add('prose');
-      renderMarkdown(row.lastChild, join(cell.source), ctx, cell.attachments);
+      renderMarkdown(row.lastChild, join(cell.source), ctx, cell.attachments, preMd);
       sec.append(row);
       return sec;
     }
@@ -1888,19 +1921,49 @@
   }
 
   // Keeps only the last \r segment of each line, which is how terminals show progress bars.
-  const collapseCR = s => s.split('\n').map(l => {
+  const collapseCR = s => (!s.includes('\r') ? s : s.split('\n').map(l => {
     if (!l.includes('\r')) return l;
     return l.split('\r').filter(Boolean).pop() || '';
-  }).join('\n');
+  }).join('\n'));
 
   // Outputs bigger than this wait behind a button so one heavy cell can't freeze the tab.
   const BIG_OUT = 1024 * 1024;
 
+  const outSizeCache = new WeakMap();
+  function valueSize(v, seen) {
+    if (v == null) return 0;
+    if (typeof v === 'string') return v.length;
+    if (typeof v !== 'object') return String(v).length;
+    if (Array.isArray(v)) {
+      let n = 0;
+      for (let i = 0; i < v.length; i++) {
+        const x = v[i];
+        n += typeof x === 'string' ? x.length : valueSize(x, seen) + 1;
+      }
+      return n;
+    }
+    if (!seen) seen = new Set();
+    if (seen.has(v)) return 0;
+    seen.add(v);
+    let n = 2;
+    for (const k in v) {
+      if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+      n += k.length + 4 + valueSize(v[k], seen);
+    }
+    return n;
+  }
+
   function outputSize(out) {
-    if (out.output_type === 'stream') return join(out.text).length;
-    if (out.output_type === 'error') return join(out.traceback).length;
+    if (!out || typeof out !== 'object') return 0;
+    const hit = outSizeCache.get(out);
+    if (hit !== undefined) return hit;
     let n = 0;
-    for (const v of Object.values(out.data || {})) n += typeof v === 'string' || Array.isArray(v) ? join(v).length : JSON.stringify(v).length;
+    if (out.output_type === 'stream') n = valueSize(out.text);
+    else if (out.output_type === 'error') n = valueSize(out.traceback);
+    else if (out.data && typeof out.data === 'object') {
+      for (const v of Object.values(out.data)) n += valueSize(v);
+    }
+    outSizeCache.set(out, n);
     return n;
   }
 
@@ -2064,18 +2127,15 @@
 
       if (type === 'text/html') {
         const scope = newScope();
-        const clean = sanitizeHtml(v, scope);
-        const probe = document.createElement('div');
-        probe.innerHTML = clean;
-        const visible = probe.textContent.trim() || probe.querySelector('img,svg,table,video,audio,canvas');
+        const d = document.createElement('div');
+        d.append(sanitizeFrag(v, scope));
+        const visible = d.textContent.trim() || d.querySelector('img,svg,table,video,audio,canvas');
         if (!visible) {
           // Typically Plotly/Bokeh/widget output that only works with JavaScript.
           skippedScript = /<script/i.test(v);
           continue;
         }
-        const d = document.createElement('div');
         d.className = `html-out ${scope}`;
-        d.innerHTML = clean;
         guardImages(d);
         d.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
         enhanceTables(d);
@@ -2229,7 +2289,7 @@
       const scope = newScope();
       const d = document.createElement('div');
       d.className = `widget-html html-out ${scope}`;
-      d.innerHTML = sanitizeHtml(text(st.value), scope);
+      d.append(sanitizeFrag(text(st.value), scope));
       d.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
       return row(st.description, d);
     }
@@ -2385,6 +2445,7 @@
   }
 
   if (window.DOMPurify) {
+    DOMPurify.setConfig({ ...SAFE_HTML, RETURN_DOM_FRAGMENT: true });
     DOMPurify.addHook('uponSanitizeElement', (node, data) => {
       if (data.tagName === 'style') node.textContent = scopeCss(node.textContent || '', activeScope);
     });
@@ -2407,10 +2468,10 @@
     });
   }
 
-  // Returns sanitized HTML; the caller adds the same `scope` class to the element that receives it.
-  function sanitizeHtml(html, scope) {
+  // Returns a sanitized DocumentFragment; the caller adds the same `scope` class to the element that receives it.
+  function sanitizeFrag(html, scope) {
     activeScope = scope;
-    return DOMPurify.sanitize(html, SAFE_HTML);
+    return DOMPurify.sanitize(html);
   }
 
   /* ---------- markdown + math ---------- */
@@ -2424,16 +2485,19 @@
     'delattr dict dir divmod enumerate eval exec filter float format frozenset getattr globals hasattr hash help hex id input int ' +
     'isinstance issubclass iter len list locals map max memoryview min next object oct open ord pow print property range repr ' +
     'reversed round set setattr slice sorted staticmethod str sum super tuple type vars zip').split(' '));
+  const PY_EXC = /^[A-Z]\w*(?:Error|Exception|Warning)$/;
   const PY_TOKEN = new RegExp([
     /(#[^\n]*)/,
-    /((?<!\w)(?:[rRbBuUfF]{1,2})?(?:'''[\s\S]*?(?:'''|(?![\s\S]))|"""[\s\S]*?(?:"""|(?![\s\S]))|'(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?))/,
-    /((?<![\w.])(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?[jJ]?))/,
+    /((?:[rRbBuUfF]{1,2})?(?:'''[\s\S]*?(?:'''|$)|"""[\s\S]*?(?:"""|$)|'(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?))/,
+    /(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?[jJ]?)/,
     /([A-Za-z_]\w*)/,
-    /((?<=^[ \t]*)@[\w.]+)/,
+    /(@[\w.]+)/,
     /(\*\*=?|\/\/=?|<<=?|>>=?|->|:=|!=|[<>=+\-*/%&|^@]=?|~)/,
     /(\n)/,
+    /([ \t]+)/,
+    /([^\sA-Za-z0-9_#"'@<>=+\-*/%&|^~!.&<>]+)/,
     /([\s\S])/,
-  ].map(r => r.source).join('|'), 'gm');
+  ].map(r => r.source).join('|'), 'g');
 
   function pyHighlight(code) {
     let out = '';
@@ -2442,38 +2506,52 @@
     let lineStart = true; // only whitespace seen since the last newline
     let after = null;     // 'def' or 'class' when the next identifier names it
     let prevDot = false;
-    const span = (cls, t) => `<span class="${cls}">${esc(t)}</span>`;
-    const reset = () => { after = null; prevDot = false; };
+    PY_TOKEN.lastIndex = 0;
     while ((m = PY_TOKEN.exec(code))) {
-      const t = m[0];
-      if (m[1]) { out += span('c1', t); continue; }
-      if (m[2]) { out += span('s', t); lineStart = false; reset(); continue; }
-      if (m[3]) { out += span('m', t); lineStart = false; reset(); continue; }
-      if (m[5]) { out += span('nd', t); lineStart = false; reset(); continue; }
-      if (m[7]) { out += t; lineStart = true; mode = null; reset(); continue; }
-      if (m[6]) { out += span('o', t); lineStart = false; reset(); continue; }
+      if (m[8]) { out += m[8]; continue; } // whitespace run (spaces/tabs)
+      if (m[7]) { out += '\n'; lineStart = true; mode = null; after = null; prevDot = false; continue; }
       if (m[4]) {
+        const t = m[4];
         const bol = lineStart;
         lineStart = false;
-        if (prevDot && !mode) { out += esc(t); prevDot = false; continue; }
+        if (prevDot && !mode) { out += t; prevDot = false; continue; }
         prevDot = false;
-        if (mode === 'alias') { out += esc(t); mode = 'mod'; continue; }
-        if (t === 'as' && mode) { out += span('kn', t); mode = 'alias'; continue; }
-        if (t === 'import' && (bol || mode === 'from')) { out += span('kn', t); mode = mode === 'from' ? null : 'mod'; continue; }
-        if (t === 'from' && bol) { out += span('kn', t); mode = 'from'; continue; }
-        if (mode) { out += span('nn', t); continue; }
-        if (after) { out += span(after === 'def' ? 'nf' : 'nc', t); after = null; continue; }
+        if (mode === 'alias') { out += t; mode = 'mod'; continue; }
+        if (t === 'as' && mode) { out += `<span class="kn">${t}</span>`; mode = 'alias'; continue; }
+        if (t === 'import' && (bol || mode === 'from')) { out += `<span class="kn">${t}</span>`; mode = mode === 'from' ? null : 'mod'; continue; }
+        if (t === 'from' && bol) { out += `<span class="kn">${t}</span>`; mode = 'from'; continue; }
+        if (mode) { out += `<span class="nn">${t}</span>`; continue; }
+        if (after) { out += `<span class="${after === 'def' ? 'nf' : 'nc'}">${t}</span>`; after = null; continue; }
         after = (t === 'def' || t === 'class') ? t : null;
-        if (PY_OPWORD.has(t)) out += span('ow', t);
-        else if (PY_CONST.has(t)) out += span('kc', t);
-        else if (PY_KW.has(t)) out += span('k', t);
-        else if (PY_BUILTIN.has(t)) out += span('nb', t);
-        else if (t === 'self' || t === 'cls') out += span('bp', t);
-        else if (/^[A-Z]\w*(Error|Exception|Warning)$/.test(t) || t === 'StopIteration' || t === 'KeyboardInterrupt') out += span('ne', t);
-        else out += esc(t);
+        if (PY_OPWORD.has(t)) out += `<span class="ow">${t}</span>`;
+        else if (PY_CONST.has(t)) out += `<span class="kc">${t}</span>`;
+        else if (PY_KW.has(t)) out += `<span class="k">${t}</span>`;
+        else if (PY_BUILTIN.has(t)) out += `<span class="nb">${t}</span>`;
+        else if (t === 'self' || t === 'cls') out += `<span class="bp">${t}</span>`;
+        else if (PY_EXC.test(t) || t === 'StopIteration' || t === 'KeyboardInterrupt') out += `<span class="ne">${t}</span>`;
+        else out += t;
         continue;
       }
-      // whitespace, punctuation
+      if (m[9]) {
+        const t = m[9];
+        lineStart = false;
+        prevDot = false;
+        if (mode === 'alias' && t.includes(',')) mode = 'mod';
+        out += t;
+        continue;
+      }
+      if (m[1]) { out += `<span class="c1">${esc(m[1])}</span>`; continue; }
+      if (m[2]) { out += `<span class="s">${esc(m[2])}</span>`; lineStart = false; after = null; prevDot = false; continue; }
+      if (m[3]) { out += `<span class="m">${m[3]}</span>`; lineStart = false; after = null; prevDot = false; continue; }
+      if (m[5]) {
+        if (lineStart) { out += `<span class="nd">${m[5]}</span>`; lineStart = false; after = null; prevDot = false; continue; }
+        out += '<span class="o">@</span>';
+        PY_TOKEN.lastIndex = m.index + 1;
+        lineStart = false; after = null; prevDot = false;
+        continue;
+      }
+      if (m[6]) { out += `<span class="o">${esc(m[6])}</span>`; lineStart = false; after = null; prevDot = false; continue; }
+      const t = m[0];
       if (!/\s/.test(t)) lineStart = false;
       prevDot = t === '.';
       if (t === ',' && mode === 'alias') mode = 'mod';
@@ -2509,6 +2587,8 @@
 
   const CODE_RE = /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`/g;
   const MATH_RE = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\\begin\{([a-zA-Z*]+)\}[\s\S]+?\\end\{\1\}|(?<!\\)\$(?=\S)(?:\\\$|[^$\n])+?(?<=\S)\$/g;
+  const MAYBE_MATH = /\$[\s\S]+\$|\\\(|\\\[|\\begin\{/;
+  const UNSAFE_BATCH_HTML = /<style\b|<!--|<\/?(?:section|svg|math|table|template|script|noscript|textarea|title|xmp|iframe|object|select)\b/i;
 
   // Pulls math out before markdown parsing so underscores and asterisks inside it survive.
   function protectMath(src) {
@@ -2520,7 +2600,7 @@
     return { text: s, math };
   }
 
-  function renderMarkdown(el, src, ctx = {}, attachments) {
+  function markdownToHtml(src, attachments) {
     if (attachments) {
       src = src.replace(/attachment:([^\s)"'>]+)/g, (m, name) => {
         const a = attachments[name] || attachments[safeDecode(name)];
@@ -2529,14 +2609,78 @@
         return type ? `data:${type};base64,${join(b64).replace(/\s/g, '')}` : m;
       });
     }
+    const hasMath = MAYBE_MATH.test(src);
+    if (!hasMath) return { html: marked.parse(src), hasMath: false };
     const { text, math } = protectMath(src);
     let html = marked.parse(text);
-    html = html.replace(/XMATHX(\d+)X/g, (_, i) => esc(math[+i]));
-    const scope = newScope();
-    el.classList.add(scope);
-    el.innerHTML = sanitizeHtml(html, scope);
+    if (math.length) html = html.replace(/XMATHX(\d+)X/g, (_, i) => esc(math[+i]));
+    return { html, hasMath: true };
+  }
+
+  // Sanitizes all eligible markdown cells of a render chunk in one DOMPurify call (~5x faster than one call per cell).
+  // Cells with <style> tags or complex raw HTML fall back to isolated per-cell sanitization so scoping and error isolation hold.
+  function batchMarkdown(cells, start, end, embedRange) {
+    const batch = [];
+    for (let i = start; i < end; i++) {
+      if (embedRange && (i + 1 < embedRange[0] || i + 1 > embedRange[1])) continue;
+      const c = cells[i];
+      if (!c || c.cell_type !== 'markdown') continue;
+      const src = join(c.source);
+      if (src.length > 65536) continue;
+      try {
+        const { html, hasMath } = markdownToHtml(src, c.attachments);
+        if (UNSAFE_BATCH_HTML.test(html)) continue;
+        batch.push({ i, html, hasMath });
+      } catch { /* let per-cell renderCell() catch and show failedCell() */ }
+    }
+    if (batch.length < 2) return null;
+    const joined = batch.map((b, k) => `<section data-nbv-b="${k}">${b.html}</section>`).join('');
+    const frag = sanitizeFrag(joined, '');
+    if (frag.children.length !== batch.length) return null;
+    const out = new Map();
+    for (let k = 0; k < batch.length; k++) {
+      const node = frag.children[k];
+      if (!node || node.tagName !== 'SECTION' || node.getAttribute('data-nbv-b') !== String(k)) return null;
+      out.set(batch[k].i, { node, hasMath: batch[k].hasMath });
+    }
+    return out;
+  }
+
+  function renderMarkdown(el, src, ctx = {}, attachments, pre) {
+    let hasMath;
+    if (pre) {
+      hasMath = pre.hasMath;
+      while (pre.node.firstChild) el.append(pre.node.firstChild);
+    } else {
+      const parsed = markdownToHtml(src, attachments);
+      hasMath = parsed.hasMath;
+      const scope = newScope();
+      el.classList.add(scope);
+      el.append(sanitizeFrag(parsed.html, scope));
+    }
     fixLinks(el, ctx);
-    typeset(el);
+    if (hasMath) typeset(el);
+  }
+
+  // Quick scan so plain Python notebooks without math don't wait on highlight.min.js or KaTeX before painting.
+  function notebookNeeds(cells, lang) {
+    let hljs = !/^(python|python3|ipython3?|py)$/.test(lang || '');
+    let katex = false;
+    const NON_PY_FENCE = /(?:```|~~~)\s*(?!python|python3|ipython3?|py\b)[a-z]/i;
+    for (let i = 0; i < cells.length && !(hljs && katex); i++) {
+      const c = cells[i];
+      if (!c || typeof c !== 'object') continue;
+      if (c.cell_type === 'markdown') {
+        const src = join(c.source);
+        if (!katex && MAYBE_MATH.test(src)) katex = true;
+        if (!hljs && NON_PY_FENCE.test(src)) hljs = true;
+      } else if (c.cell_type === 'code' && !katex && Array.isArray(c.outputs)) {
+        for (const o of c.outputs) {
+          if (o && o.data && typeof o.data === 'object' && ('text/latex' in o.data || 'text/markdown' in o.data)) { katex = true; break; }
+        }
+      }
+    }
+    return { hljs, katex };
   }
 
   // Math limits: one huge or deeply nested equation can freeze the tab, so oversize input is shown as text
@@ -2574,20 +2718,29 @@
     return loadedFiles.get(url);
   }
 
-  let renderLibs = null;
+  let hljsPromise = null, katexPromise = null, katexPatched = false;
   function ensureRenderLibs() {
-    if (!renderLibs) {
-      renderLibs = Promise.all([
-        loadFile('script', 'src', 'assets/vendor/highlight.min.js'),
-        loadFile('link', 'href', 'assets/vendor/katex/katex.min.css', { rel: 'stylesheet' }),
-        loadFile('script', 'src', 'assets/vendor/katex/katex.min.js').then(ok => ok && loadFile('script', 'src', 'assets/vendor/katex/auto-render.min.js')),
-      ]).then(patchKatex);
+    const need = arguments[0] || { hljs: true, katex: true };
+    const wait = [];
+    if (need.hljs) {
+      if (!hljsPromise) hljsPromise = loadFile('script', 'src', 'assets/vendor/highlight.min.js');
+      wait.push(hljsPromise);
     }
-    return renderLibs;
+    if (need.katex) {
+      if (!katexPromise) {
+        katexPromise = Promise.all([
+          loadFile('link', 'href', 'assets/vendor/katex/katex.min.css', { rel: 'stylesheet' }),
+          loadFile('script', 'src', 'assets/vendor/katex/katex.min.js').then(ok => ok && loadFile('script', 'src', 'assets/vendor/katex/auto-render.min.js')),
+        ]).then(patchKatex);
+      }
+      wait.push(katexPromise);
+    }
+    return Promise.all(wait);
   }
 
   function patchKatex() {
-    if (!(window.katex && katex.render)) return;
+    if (katexPatched || !(window.katex && katex.render)) return;
+    katexPatched = true;
     const render = katex.render.bind(katex);
     katex.render = (tex, el, opts) => {
       const spent = mathMs + (mathStart ? performance.now() - mathStart : 0);
@@ -2728,6 +2881,7 @@
   /* ---------- ANSI colors (tracebacks, colored logs) ---------- */
 
   function ansiToHtml(str) {
+    if (!str.includes('\x1b')) return esc(str);
     const NAMES = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'];
     const re = /\x1b\[([0-9;]*)([A-Za-z])/g;
     let fg = null, bg = null, bold = false, out = '', last = 0, m;
@@ -3299,15 +3453,16 @@
         const ctx = out.getContext('2d');
         const imgData = ctx.createImageData(w, h);
         const dst = imgData.data;
-        let diff = 0;
         const total = w * h;
-        for (let i = 0; i < da.length; i += 4) {
-          const delta = Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) + Math.abs(da[i + 3] - db[i + 3]);
-          if (delta > 12) {
+        const da32 = new Uint32Array(da.buffer, da.byteOffset, total);
+        const db32 = new Uint32Array(db.buffer, db.byteOffset, total);
+        let diff = 0;
+        for (let p = 0, i = 0; p < total; p++, i += 4) {
+          if (da32[p] !== db32[p] && (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) + Math.abs(da[i + 3] - db[i + 3])) > 12) {
             diff++;
             dst[i] = 224; dst[i + 1] = 36; dst[i + 2] = 122; dst[i + 3] = 255;
           } else {
-            const g = Math.round(255 - (255 - (db[i] * 0.299 + db[i + 1] * 0.587 + db[i + 2] * 0.114)) * 0.22);
+            const g = (255 - (255 - (db[i] * 0.299 + db[i + 1] * 0.587 + db[i + 2] * 0.114)) * 0.22 + 0.5) | 0;
             dst[i] = g; dst[i + 1] = g; dst[i + 2] = g; dst[i + 3] = 255;
           }
         }
@@ -3564,9 +3719,6 @@
 
     try {
       if (!parts.length) return renderHome();
-
-      // Anything that can show a notebook starts loading highlighting and math now, alongside the notebook itself.
-      if (parts[0] !== 'compare') ensureRenderLibs();
 
       if ((parts[0] === 'url' || parts[0] === 'urls') && parts[1]) {
         return await viewNotebook({ url: nbviewerUrl(parts[0], parts.slice(1).join('/')) }, id);
