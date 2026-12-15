@@ -25,6 +25,7 @@ A client-side Jupyter notebook viewer for GitHub repos (public, and private with
 - **Embed** a notebook: the Embed dialog builds an `<iframe>` snippet for `/embed/...` with optional cell ranges (`?cells=2-5`), `?hide-code=1`, `?hide-outputs=1`, and `?theme=light|dark`, and posts its rendered height (`nbview:height`) so host pages can auto-resize the frame (the rest of the site still can’t be framed)
 - Notebooks you open are kept in this browser (alongside the cached syntax and math libraries) so they still read with no network; the home page lists them on a **Saved for offline reading** shelf with per-notebook remove, a one-click clear button, and `offline` badges on **Recently opened**
 - Light and dark mode, following your system until you pick one
+- **Browser extension and PR Action (optional):** install the zero-permission [browser extension](extension/README.md) for one-click **Open in nbview** and **Diff in nbview** buttons directly on GitHub, or add the reusable [PR diff Action](.github/actions/pr-diff/README.md) to post `nbview.org` diff links on pull requests touching `.ipynb` files
 
 nbview is an independent project and is not affiliated with Project Jupyter or nbviewer.
 
@@ -92,6 +93,8 @@ nbview/
 │   ├── screenshots/     captures of the home page for the install prompt
 │   ├── og-light.png     1200x630 link-preview image (og-dark.png is the dark variant)
 │   └── og-dark.png
+├── .github/actions/pr-diff/  reusable GitHub Action that comments nbview diff links on notebook PRs
+├── extension/           Manifest V3 browser extension (Open in nbview and Diff in nbview buttons on GitHub)
 ├── scripts/check-changelog-refs.mjs  fails when a changelog entry cites a commit outside its release tag
 ├── scripts/stamp-assets.mjs  writes the ?v= content hash for CSS and JS into index.html and functions/embed/[[path]].js
 ├── tests/               regression tests (Playwright)
