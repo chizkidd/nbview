@@ -2850,6 +2850,27 @@ test('smarter embeds: dialog updates snippet options live, and embed mode filter
   });
 });
 
+test('embed: the page the Function sends renders on somebody else’s site, under its real policy', async () => {
+  const root = path.join(__dirname, '..');
+  const { onRequest } = await import(require('url').pathToFileURL(path.join(root, 'functions', 'embed', '[[path]].js')).href);
+  const env = { ASSETS: { fetch: async () => new Response(fs.readFileSync(path.join(root, 'index.html'), 'utf8')) } };
+  await run({ hash: '', raw: nb([md('hello $x^2$'), code('x = 1')]), serviceWorkers: 'block' }, async ({ page, ctx, base }) => {
+    const missing = [];
+    page.on('response', r => { if (r.url().startsWith(base) && r.status() >= 400) missing.push(r.url()); });
+    await ctx.route('**/embed/**', async r => {
+      const res = await onRequest({ request: new Request(r.request().url()), env });
+      return r.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: await res.text() });
+    });
+    await ctx.route('http://blog.example/**', r => r.fulfill({ contentType: 'text/html', body: `<!doctype html><title>blog</title><iframe src="${base}/embed/github/o/r/blob/main/deep/folder/t.ipynb?theme=dark" width="800" height="600"></iframe>` }));
+    await page.goto('http://blog.example/post');
+    const frame = page.frameLocator('iframe');
+    await frame.locator('.cell').nth(1).waitFor({ timeout: 10000 });
+    await frame.locator('.katex').first().waitFor({ timeout: 10000 });
+    const styled = await frame.locator('.cells').evaluate(() => [...document.styleSheets].some(x => /assets\/css\/style\.css/.test(x.href || '') && x.cssRules.length > 0));
+    assert(styled && !missing.length, { styled, missing });
+  });
+});
+
 test('compare dialog: branch picker lists other branches and clicking one fills and compares', () => {
   const branches = [{ name: 'main' }, { name: 'experiment' }, { name: 'ablation' }];
   return run({

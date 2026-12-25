@@ -17,6 +17,7 @@ All notable changes to nbview. Dates are when the release’s last change landed
 - **A larger attack collection in the tests.** More than 30 attempts to get a script past the sanitizer run as an HTML output, in Markdown, in a widget and again in the exported `.html` file with its own protection removed. None of them ran, before or after these changes.
 
 ### Fixed
+- **Embedded notebooks load again.** The embed page’s own security policy blocked the `<base>` tag it relies on, so its scripts and fonts were requested from the wrong address and every embed showed an error. The tests now load the real embed page, under its real policy, inside another site’s page.
 - **An unclosed tag no longer spills into the next cells.** A Markdown cell with an unclosed `<a>`, `<b>` or `<font>` turned the cells after it into part of the link, or bold, or colored.
 - **Links to a place in the notebook work in more cases.** They now find `<a name="...">`, headings whose id is a common word such as `links`, and targets linked from an HTML output, which used to open a new tab.
 
