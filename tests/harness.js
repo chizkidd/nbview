@@ -16,6 +16,7 @@ const code = (s, outputs = [], n = 1) => ({ cell_type: 'code', execution_count: 
 const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } };
 
 let server, browser, base;
+const refused = []; // everything the Trusted Types policy turned away in this run, whichever test it happened in
 
 // The headers Cloudflare Pages will send, read from the repo's own _headers file, so tests run under the real
 // Content-Security-Policy and a violation shows up as a failing test instead of a surprise in production.
@@ -24,7 +25,8 @@ function readHeaders() {
   let current = null;
   for (const raw of fs.readFileSync(path.join(ROOT, '_headers'), 'utf8').split('\n')) {
     if (!raw.trim() || raw.trim().startsWith('#')) continue;
-    if (!/^\s/.test(raw)) { current = { pattern: raw.trim(), headers: {} }; rules.push(current); continue; }
+    if (!/^\s/.test(raw)) { current = { pattern: raw.trim(), headers: {}, drop: [] }; rules.push(current); continue; }
+    if (current && raw.trim().startsWith('!')) { current.drop.push(raw.trim().slice(1).trim()); continue; }
     const i = raw.indexOf(':');
     if (current && i > 0) current.headers[raw.slice(0, i).trim()] = raw.slice(i + 1).trim();
   }
@@ -40,7 +42,12 @@ async function start() {
     const file = path.join(ROOT, p);
     if (!file.startsWith(ROOT) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end(); }
     const headers = { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' };
-    for (const rule of rules) if (matches(rule.pattern, p)) Object.assign(headers, rule.headers);
+    // As Cloudflare applies them: in order, "!" removes a header an earlier rule set, and a header set twice is sent as both.
+    for (const rule of rules) {
+      if (!matches(rule.pattern, req.url.split('?')[0])) continue;
+      for (const k of rule.drop) delete headers[k];
+      for (const [k, v] of Object.entries(rule.headers)) headers[k] = headers[k] && k !== 'Content-Type' ? `${headers[k]}, ${v}` : v;
+    }
     // Safari does not match 'self' inside the sandboxed chart frame, so the policy also names the site; here the site is the test server.
     for (const k of Object.keys(headers)) headers[k] = headers[k].replace('https://nbview.org', base);
     // Production is https, where `connect-src https:` already allows the worker to fetch the site's own files. These tests
@@ -138,6 +145,7 @@ async function open(opts = {}) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(String(e.message)));
+  page.on('console', m => { if (/Trusted ?(?:Type|HTML|Script)/i.test(m.text())) refused.push(m.text().slice(0, 200)); });
   await page.goto(base + '/' + (opts.hash || ''), { waitUntil: 'load' });
   await page.waitForSelector(opts.waitFor || '.cell, .error-box, #big-open, .home, .listing, .diffview, .compare-slots, .compare-links', { timeout: opts.timeout || 20000 }).catch(() => {});
   if (opts.settle) await page.waitForTimeout(opts.settle);
@@ -168,4 +176,4 @@ const state = page => page.evaluate(() => ({
   title: document.title,
 }));
 
-module.exports = { start, stop, open, state, visibleCopy, nb, md, code, hostOf, get base() { return base; } };
+module.exports = { refused, start, stop, open, state, visibleCopy, nb, md, code, hostOf, get base() { return base; } };

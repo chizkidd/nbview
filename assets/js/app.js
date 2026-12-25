@@ -42,6 +42,42 @@
 
   const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   const esc = s => String(s).replace(/[&<>"']/g, c => ESC[c]);
+
+  // The site's policy turns on Trusted Types: the browser refuses a plain string wherever it could become HTML or a script.
+  // Notebook HTML gets in through DOMPurify only. The page's own HTML gets in here, and is checked before it is shown, so a
+  // name somebody forgot to escape still cannot run anything. Browsers without Trusted Types take the same path.
+  const LIBRARY = /^assets\/vendor\/[\w./-]+\.js$/;
+  const trusted = window.trustedTypes ? trustedTypes.createPolicy('nbview', {
+    createHTML: html => html,
+    createScriptURL: url => { if (!LIBRARY.test(url) || url.includes('..')) throw new TypeError(`Not a library of this site: ${url}`); return url; },
+  }) : { createHTML: html => html, createScriptURL: url => url };
+  const NEVER_OURS = /^(?:script|iframe|object|embed|base|meta|link|style)$/i;
+  const RUNS = /^(?:javascript|vbscript|data):$/;
+
+  function runsCode(value) {
+    if (/^(?:#|\/|https?:)/i.test(value)) return false;
+    try { return RUNS.test(new URL(value, location.href).protocol); } catch { return false; }
+  }
+
+  function setHtml(el, html) {
+    const t = document.createElement('template'); // nothing in a template loads or runs
+    t.innerHTML = trusted.createHTML(html);
+    for (const n of t.content.querySelectorAll('*')) {
+      if (NEVER_OURS.test(n.tagName)) { n.remove(); continue; }
+      for (const { name, value } of [...n.attributes]) {
+        if (/^on|^srcdoc$/i.test(name) || (/^(?:xlink:href|href|action|formaction)$/i.test(name) && runsCode(value))) n.removeAttribute(name);
+      }
+    }
+    el.replaceChildren(t.content);
+  }
+
+  // Highlighted code and colored logs run to thousands of elements, all of them plain spans, so one search is enough.
+  const NOT_A_TOKEN = /<(?!\/span>|span(?: (?:class|style)="[^"<>]*")?>)/;
+  function setTokens(el, html) {
+    if (NOT_A_TOKEN.test(html)) setHtml(el, html);
+    else el.innerHTML = trusted.createHTML(html);
+  }
+
   const enc = p => String(p).split('/').map(encodeURIComponent).join('/');
   const join = v => Array.isArray(v) ? v.join('') : (v == null ? '' : String(v));
   const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
@@ -381,7 +417,7 @@
       if (!branches.length && !tags.length) {
         const err = brRes.status === 'rejected' ? brRes.reason : tgRes.status === 'rejected' ? tgRes.reason : null;
         const msg = err instanceof ViewError ? err.title : 'No branches or tags found.';
-        box.innerHTML = `<p class="ref-status">${esc(msg)}</p>`;
+        setHtml(box, `<p class="ref-status">${esc(msg)}</p>`);
         delete menu.dataset.loaded;
         return;
       }
@@ -400,7 +436,7 @@
       for (const b of branches) html.push(itemLink(b, 'branch'));
       for (const t of tags) html.push(itemLink(t, 'tag'));
       html.push('<p class="ref-status ref-empty" hidden>No matching branches or tags.</p>');
-      box.innerHTML = html.join('');
+      setHtml(box, html.join(''));
       const filter = box.querySelector('.ref-filter');
       const empty = box.querySelector('.ref-empty');
       if (filter) {
@@ -416,7 +452,7 @@
         });
       }
     } catch {
-      box.innerHTML = '<p class="ref-status">Couldn’t load branches or tags.</p>';
+      setHtml(box, '<p class="ref-status">Couldn’t load branches or tags.</p>');
       delete menu.dataset.loaded;
     }
   }
@@ -445,14 +481,14 @@
   /* ---------- views ---------- */
 
   function showLoading(msg) {
-    app.innerHTML = `<div class="loading" role="status"><span class="prompt in">In [<span class="star">*</span>]:</span><span>${esc(msg)}</span></div>`;
+    setHtml(app, `<div class="loading" role="status"><span class="prompt in">In [<span class="star">*</span>]:</span><span>${esc(msg)}</span></div>`);
   }
 
   function renderError(e) {
     const title = e.title || 'Something went wrong';
     const detail = e.detail || e.message || 'An unexpected error occurred.';
     const choose = e.opts && e.opts.access && appSignedIn();
-    app.innerHTML = `
+    setHtml(app, `
       <div class="error-box" role="alert">
         <h1>${esc(title)}</h1>
         <p>${esc(detail)}</p>
@@ -461,7 +497,7 @@
             : e.opts && e.opts.token ? `<button class="btn primary" id="err-token" type="button">${signInEnded() ? 'Sign in again' : 'Add GitHub token'}</button>` : ''}
           <a class="btn" href="#/">Back to start</a>
         </div>
-      </div>`;
+      </div>`);
     const b = document.getElementById('err-token');
     if (b) b.addEventListener('click', openSettings);
     if (choose) document.getElementById('err-repos').addEventListener('click', refreshOnReturn);
@@ -539,7 +575,7 @@
   function renderHome() {
     document.title = 'nbview: Jupyter notebook viewer for GitHub';
     const recents = getRecents();
-    app.innerHTML = `
+    setHtml(app, `
       <div class="home">
         <h1 class="home-title">Read Jupyter notebooks from any GitHub repo.</h1>
         <form class="hero-cell" id="hero-form">
@@ -569,12 +605,12 @@
                 </li>`).join('')}
             </ul>
           </section>` : ''}
-      </div>`;
+      </div>`);
 
     document.getElementById('hero-form').addEventListener('submit', e => {
       e.preventDefault();
       const ok = go(document.getElementById('hero-input').value);
-      if (ok) document.getElementById('hero-prompt').innerHTML = 'In [<span class="star">*</span>]:';
+      if (ok) setHtml(document.getElementById('hero-prompt'), 'In [<span class="star">*</span>]:');
     });
     document.getElementById('file-input').addEventListener('change', e => openLocal(e.target.files[0]));
 
@@ -587,7 +623,7 @@
       if (recList) {
         for (const li of recList.querySelectorAll('.entry')) {
           const sz = li.querySelector('.size');
-          if (sz) sz.innerHTML = savedHashes.has(li.dataset.hash) ? '<span class="tag">offline</span>' : '';
+          if (sz) setHtml(sz, savedHashes.has(li.dataset.hash) ? '<span class="tag">offline</span>' : '');
         }
       }
       if (!saved.length) {
@@ -597,7 +633,7 @@
       }
       const n = saved.length;
       box.hidden = false;
-      box.innerHTML = `
+      setHtml(box, `
         <div class="offline-head">
           <h2>Saved for offline reading</h2>
           <p class="hint">${n} notebook${n === 1 ? '' : 's'} saved in this browser for offline reading.</p>
@@ -612,7 +648,7 @@
               <span class="size"><button class="btn off-rm" type="button" data-off-url="${esc(item.url)}" aria-label="Remove ${esc(item.name || 'notebook')} from offline storage">Remove</button></span>
             </li>`;
           }).join('')}
-        </ul>`;
+        </ul>`);
       document.getElementById('offline-clear').addEventListener('click', async () => {
         await offClear();
         await paintOffline();
@@ -687,7 +723,7 @@
     const baseCount = own
       ? (repos.length === 100 ? 'The 100 most recently updated repositories' : `${repos.length} repositories`)
       : (repos.length === 100 ? 'The 100 most recently updated public repositories' : `${repos.length} public repositories`);
-    app.innerHTML = `
+    setHtml(app, `
       <div class="page">
         <nav class="crumbs"><a href="#/">Home</a><span class="sep">/</span><span aria-current="page">${esc(owner)}</span></nav>
         <header class="page-head">
@@ -703,7 +739,7 @@
             </a>
             <span class="size">${r.private ? '<span class="tag">private</span>' : ''}${r.language === 'Jupyter Notebook' ? '<span class="tag">notebooks</span>' : esc(r.language || '')}</span>
           </li>`).join('')}</ul><p class="empty" id="list-empty" hidden>No matching repositories.</p>` : `<p class="empty">${esc(owner)} has no ${own ? '' : 'public '}repositories.</p>`}
-      </div>`;
+      </div>`);
     if (viaApp) document.getElementById('list-repos').addEventListener('click', refreshOnReturn);
     setupListFilter({
       input: document.getElementById('list-filter'),
@@ -754,7 +790,7 @@
     }).join('');
     const baseTreeCount = `${nbCount === 1 ? '1 notebook' : `${nbCount} notebooks`} in this folder`;
 
-    app.innerHTML = `
+    setHtml(app, `
       <div class="page">
         <nav class="crumbs">${crumbs(owner, repo, ref, path)}</nav>
         <header class="page-head">
@@ -773,7 +809,7 @@
         </ul>
         <p class="empty" id="list-empty" hidden>No matching files in this folder.</p>
         <div id="readme"></div>
-      </div>`;
+      </div>`);
 
     const listing = document.getElementById('listing');
     const onlyNbBox = document.getElementById('only-nb');
@@ -803,7 +839,7 @@
           if (needHljs || needKatex) await ensureRenderLibs({ hljs: needHljs, katex: needKatex });
           if (stale(id)) return;
           const box = document.getElementById('readme');
-          box.innerHTML = `<h2 class="readme-title">${esc(readme.name)}</h2><div class="prose"></div>`;
+          setHtml(box, `<h2 class="readme-title">${esc(readme.name)}</h2><div class="prose"></div>`);
           katexMacros = {};
           renderMarkdown(box.lastElementChild, md, { owner, repo, ref, dir: path, rawBase: readme.download_url });
         })
@@ -903,7 +939,7 @@
     const orderLabel = () => (sortMode === 'date' ? 'newest first' : 'ordered by path');
 
     document.title = `${files.length} notebook${files.length === 1 ? '' : 's'} in ${owner}/${repo} | nbview`;
-    app.innerHTML = `
+    setHtml(app, `
       <div class="page">
         <nav class="crumbs">${crumbs(owner, repo, ref, '', 'notebooks')}</nav>
         <header class="page-head">
@@ -918,7 +954,7 @@
           ${dated ? '<button class="btn" id="list-sort" type="button">Order by path</button>' : ''}
         </div>` : ''}
         ${files.length ? `<ul class="listing" id="listing">${renderRows(byDate)}</ul><p class="empty" id="list-empty" hidden>No matching notebooks.</p>` : '<p class="empty">This repository has no notebooks on this branch.</p>'}
-      </div>`;
+      </div>`);
 
     const listing = document.getElementById('listing');
     const reapply = setupListFilter({
@@ -933,7 +969,7 @@
       sortBtn.addEventListener('click', () => {
         sortMode = sortMode === 'date' ? 'path' : 'date';
         sortBtn.textContent = sortMode === 'date' ? 'Order by path' : 'Newest first';
-        listing.innerHTML = renderRows(sortMode === 'date' ? byDate : files);
+        setHtml(listing, renderRows(sortMode === 'date' ? byDate : files));
         reapply();
       });
     }
@@ -977,7 +1013,7 @@
   function showBigWarning(name, text, onOpen) {
     if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     downloadUrl = URL.createObjectURL(new Blob([text], { type: 'application/x-ipynb+json' }));
-    app.innerHTML = `
+    setHtml(app, `
       <div class="error-box" role="alert">
         <h1>This notebook is large (${esc(fmtSize(text.length))})</h1>
         <p>Big embedded outputs, such as images and tables, can make this tab slow or freeze it while the notebook renders. You can open it anyway or download the file instead.</p>
@@ -986,7 +1022,7 @@
           <a class="btn" id="big-dl" download="${esc(name)}">Download</a>
           <a class="btn" href="#/">Back to start</a>
         </div>
-      </div>`;
+      </div>`);
     document.getElementById('big-dl').href = downloadUrl;
     document.getElementById('big-open').addEventListener('click', onOpen);
   }
@@ -1210,7 +1246,7 @@
         }).join('')}</nav>`
       : '';
 
-    app.innerHTML = `
+    setHtml(app, `
       <article class="nb">
         <nav class="crumbs">${info.crumbs || ''}</nav>
         <header class="nb-head">
@@ -1258,7 +1294,7 @@
           <button class="btn" id="find-close" type="button">Close</button>
         </div>
         <div class="cells" id="cells"></div>
-      </article>`;
+      </article>`);
 
     if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     downloadUrl = URL.createObjectURL(new Blob([info.text], { type: 'application/x-ipynb+json' }));
@@ -1863,7 +1899,7 @@
       const code = document.createElement('code');
       code.className = 'hljs';
       const source = join(cell.source);
-      code.innerHTML = highlight(source, lang);
+      setTokens(code, highlight(source, lang));
       if (source.length <= MAX_HIGHLIGHT) {
         const gutter = document.createElement('span');
         gutter.className = 'gutter';
@@ -2038,7 +2074,7 @@
     if (out.output_type === 'stream') {
       const pre = document.createElement('pre');
       pre.className = 'stream' + (out.name === 'stderr' ? ' stderr' : '');
-      pre.innerHTML = ansiToHtml(collapseCR(join(out.text)));
+      setTokens(pre, ansiToHtml(collapseCR(join(out.text))));
       wrap.append(pre);
       return wrap;
     }
@@ -2047,7 +2083,7 @@
       const pre = document.createElement('pre');
       pre.className = 'error';
       const tb = out.traceback && out.traceback.length ? out.traceback.join('\n') : `${out.ename}: ${out.evalue}`;
-      pre.innerHTML = ansiToHtml(tb);
+      setTokens(pre, ansiToHtml(tb));
       wrap.append(pre);
       return wrap;
     }
@@ -2180,7 +2216,7 @@
         }
         d.className = `html-out ${scope}`;
         guardMedia(d, ctx);
-        d.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
+        openLinksAway(d);
         enhanceTables(d);
         wrap.append(d);
         return true;
@@ -2263,7 +2299,7 @@
       }
 
       const pre = document.createElement('pre');
-      pre.innerHTML = type === 'application/json' ? esc(JSON.stringify(v, null, 2)) : ansiToHtml(v);
+      setTokens(pre, type === 'application/json' ? esc(JSON.stringify(v, null, 2)) : ansiToHtml(v));
       wrap.append(pre);
       if (skippedScript && !fig) wrap.append(scriptNote());
       return true;
@@ -2334,7 +2370,7 @@
       d.className = `widget-html html-out ${scope}`;
       d.append(sanitizeFrag(text(st.value), scope));
       guardMedia(d, ctx);
-      d.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
+      openLinksAway(d);
       return row(st.description, d);
     }
     if (kind === 'Label') return row(st.description, span(text(st.value)));
@@ -2458,9 +2494,14 @@
   // Notebook HTML is untrusted. Forms and form controls are removed (no fake sign-in boxes), and author CSS
   // keeps colors, borders and fonts but loses anything that can position, cover or restyle the page.
   const SAFE_HTML = {
-    FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'option', 'optgroup', 'fieldset', 'link', 'meta', 'base'],
+    FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'option', 'optgroup', 'fieldset', 'link', 'meta', 'base', 'dialog', 'template'],
     // srcset, poster and background each fetch a file the moment the HTML is shown, and none has a click to wait for.
-    FORBID_ATTR: ['formaction', 'form', 'ping', 'srcset', 'imagesrcset', 'poster', 'background'],
+    FORBID_ATTR: ['formaction', 'form', 'ping', 'srcset', 'imagesrcset', 'poster', 'background',
+      // Attributes that act on the page around the cell: its tab order, and layers above everything else.
+      'tabindex', 'popover', 'popovertarget', 'popovertargetaction'],
+    // The page keeps its own state in data attributes, so a notebook may not bring any. data-nbv-b is batchMarkdown's.
+    ALLOW_DATA_ATTR: false,
+    ADD_ATTR: ['data-nbv-b'],
     FORCE_BODY: true, // keep a leading <style> (pandas Styler starts with one) instead of dropping it
   };
   const BAD_PROP = /^(position|z-index|inset(-.*)?|top|left|right|bottom)$/;
@@ -2499,6 +2540,47 @@
     if (badCss(style.cssText)) style.cssText = '';
   }
 
+  // Names a notebook chose are kept apart from the page's own. Every id gets a prefix, the one GitHub uses, and so does
+  // everything that refers to an id. A class gets it only when the site's stylesheet uses the same name, so a notebook's
+  // "btn" or "menu" neither looks nor behaves like the page's, while a class of its own stays as written. The token classes
+  // of highlighted code are left alone: they only set colors, and code in markdown cells arrives here already highlighted.
+  const USER = 'user-content-';
+  const CODE_CLASS = /^(?:hljs.*|language-.*|katex.*|mathnormal|mathit|class_|function_|c1?|cm|k[cdnprt]?|n[bcdefn]|ow|bp|s|mf?|mi|o)$/;
+  let siteClasses = null;
+
+  function isSiteClass(name) {
+    if (!siteClasses) {
+      siteClasses = new Set();
+      const read = rules => {
+        for (const rule of rules) {
+          if (rule.selectorText) for (const m of rule.selectorText.matchAll(/\.(-?[a-z_][\w-]*)/gi)) siteClasses.add(m[1]);
+          if (rule.cssRules) read(rule.cssRules);
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try { if (/\/assets\/css\/style\.css/.test(sheet.href || '')) read(sheet.cssRules); } catch { /* not readable: nothing to keep apart */ }
+      }
+    }
+    return name.startsWith('nbv-') || (siteClasses.has(name) && !CODE_CLASS.test(name));
+  }
+
+  const userName = v => (v.startsWith(USER) ? v : USER + v);
+  const userNames = v => v.replace(/\S+/g, userName);
+  const userClasses = v => v.replace(/\S+/g, c => (isSiteClass(c) ? userName(c) : c));
+  const userRef = v => v.replace(/^\s*#(?!\/)(.+)$/s, (m, id) => '#' + userName(id)); // "#/..." is an address in the app
+  const RENAME = {
+    id: userName, name: userName, class: userClasses, href: userRef, 'xlink:href': userRef, usemap: userRef,
+  };
+  for (const k of ['for', 'headers', 'aria-labelledby', 'aria-describedby', 'aria-controls', 'aria-owns', 'aria-details',
+    'aria-flowto', 'aria-activedescendant', 'aria-errormessage']) RENAME[k] = userNames;
+
+  // The same names in a selector. Strings and attribute tests are stepped over, so a "." or "#" in one is not a name.
+  const SELECTOR_NAME = /\[\s*id\s*\^?=\s*["']?|\[[^\]"']*(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')?|([#.])((?:\\[0-9a-f]{1,6}\s?|\\[^\n]|[\w\-\u0080-\uffff])+)/gi;
+  const userSelector = sel => sel.replace(SELECTOR_NAME, (m, kind, name) => {
+    if (!kind) return /^\[\s*id\s*\^?=/i.test(m) ? m.replace(/(=\s*["']?)/, `$1${USER}`) : m;
+    return kind === '#' || isSiteClass(cssUnescape(name)) ? kind + userName(name) : m;
+  });
+
   // Keeps plain style rules, filters their declarations, and confines every selector to one cell.
   function scopeCss(text, scope) {
     let sheet;
@@ -2507,7 +2589,7 @@
     for (const rule of sheet.cssRules) {
       if (!(rule instanceof CSSStyleRule)) continue;
       cleanDecls(rule.style);
-      if (rule.style.length) out += `.${scope} :is(${rule.selectorText}) { ${rule.style.cssText} }\n`;
+      if (rule.style.length) out += `.${scope} :is(${userSelector(rule.selectorText)}) { ${rule.style.cssText} }\n`;
     }
     return out;
   }
@@ -2516,6 +2598,10 @@
     DOMPurify.setConfig({ ...SAFE_HTML, RETURN_DOM_FRAGMENT: true });
     DOMPurify.addHook('uponSanitizeElement', (node, data) => {
       if (data.tagName === 'style') node.textContent = scopeCss(node.textContent || '', activeScope);
+    });
+    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+      const rename = Object.hasOwn(RENAME, data.attrName) && RENAME[data.attrName];
+      if (rename && data.attrValue) data.attrValue = rename(data.attrValue);
     });
     DOMPurify.addHook('afterSanitizeAttributes', node => {
       if (!node.hasAttribute || !node.hasAttribute('style') || !node.style) return;
@@ -2542,7 +2628,9 @@
       // SVG takes url(...) in plain attributes such as fill, mask and filter. Only a reference into the same picture stays.
       if (node.namespaceURI === SVG_NS) {
         for (const a of [...node.attributes]) {
-          if (a.name !== 'style' && EXTERNAL_REF.test(a.value)) node.removeAttribute(a.name);
+          if (a.name === 'style') continue;
+          if (EXTERNAL_REF.test(a.value)) node.removeAttribute(a.name);
+          else if (/url\s*\(/i.test(a.value)) node.setAttribute(a.name, a.value.replace(/(url\s*\(\s*["']?\s*#)(?!user-content-)/gi, `$1${USER}`));
         }
       }
     });
@@ -2697,6 +2785,17 @@
     return { html, hasMath: true };
   }
 
+  // An unclosed <a>, <b> or <font> is carried into whatever follows it, so a cell with one cannot share a parse with others.
+  const FORMATTING = /<(\/?)(a|b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)\b/gi;
+  function leavesOpen(html) {
+    const open = {};
+    for (const [, close, tag] of html.matchAll(FORMATTING)) {
+      const t = tag.toLowerCase();
+      open[t] = (open[t] || 0) + (close ? -1 : 1);
+    }
+    return Object.values(open).some(n => n !== 0);
+  }
+
   // Sanitizes all eligible markdown cells of a render chunk in one DOMPurify call (~5x faster than one call per cell).
   // Cells with <style> tags or complex raw HTML fall back to isolated per-cell sanitization so scoping and error isolation hold.
   function batchMarkdown(cells, start, end, embedRange) {
@@ -2709,7 +2808,7 @@
       if (src.length > 65536) continue;
       try {
         const { html, hasMath } = markdownToHtml(src, c.attachments);
-        if (UNSAFE_BATCH_HTML.test(html)) continue;
+        if (UNSAFE_BATCH_HTML.test(html) || leavesOpen(html)) continue;
         batch.push({ i, html, hasMath });
       } catch { /* let per-cell renderCell() catch and show failedCell() */ }
     }
@@ -2789,7 +2888,7 @@
       loadedFiles.set(url, new Promise(resolve => {
         const el = document.createElement(tag);
         Object.assign(el, extra);
-        el[attr] = url;
+        el[attr] = tag === 'script' ? trusted.createScriptURL(url) : url;
         el.onload = () => resolve(true);
         el.onerror = () => resolve(false); // the notebook still opens, just without that library
         document.head.append(el);
@@ -2864,9 +2963,11 @@
   const slug = s => s.toLowerCase().replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-');
 
   function jumpTo(id) {
-    let t = document.getElementById(id);
+    // Only a target inside a notebook or README counts, never one of the page's own ids.
+    const name = id.startsWith(USER) ? id.slice(USER.length) : id;
+    let t = document.getElementById(USER + name) || app.querySelector(`a[name="${CSS.escape(USER + name)}"]`);
     if (!t) {
-      const want = id.toLowerCase();
+      const want = name.toLowerCase();
       t = [...app.querySelectorAll('h1,h2,h3,h4,h5,h6')].find(h => {
         const txt = h.textContent.trim();
         return txt.replace(/\s+/g, '-').toLowerCase() === want || slug(txt) === want;
@@ -2955,6 +3056,20 @@
     img.replaceWith(btn);
   }
 
+  const jumpOnClick = a => {
+    const id = a.getAttribute('href').slice(1);
+    a.addEventListener('click', e => { e.preventDefault(); jumpTo(safeDecode(id)); });
+  };
+
+  // Links in an HTML output open in a new tab, except those to a place in the same notebook.
+  function openLinksAway(el) {
+    for (const a of el.querySelectorAll('a[href]')) {
+      if (/^#(?!\/)/.test(a.getAttribute('href'))) { jumpOnClick(a); continue; }
+      a.target = '_blank';
+      a.rel = 'noopener';
+    }
+  }
+
   // Makes relative images and links in markdown point at the right place.
   function fixLinks(el, ctx) {
     guardMedia(el, ctx);
@@ -2962,7 +3077,7 @@
     el.querySelectorAll('a[href]').forEach(a => {
       const href = a.getAttribute('href');
       if (href.startsWith('#')) {
-        a.addEventListener('click', e => { e.preventDefault(); jumpTo(safeDecode(href.slice(1))); });
+        jumpOnClick(a);
         return;
       }
       if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
@@ -3226,7 +3341,7 @@
         <span class="muted" id="name-${key}">Choose or drop an .ipynb file</span>
         <input type="file" id="file-${key}" accept=".ipynb,application/json" hidden>
       </label>`;
-    app.innerHTML = `
+    setHtml(app, `
       <div class="page">
         <nav class="crumbs"><a href="#/">Home</a><span class="sep">/</span><span aria-current="page">Compare</span></nav>
         <header class="page-head"><h1>Compare two notebooks</h1></header>
@@ -3262,7 +3377,7 @@
           </form>
         </section>
         <p class="hint form-error" id="compare-msg" role="alert" hidden></p>
-      </div>`;
+      </div>`);
     const modes = ['links', 'files', 'mixed'];
     const setMode = mode => {
       for (const m of modes) {
@@ -3486,7 +3601,7 @@
     const state = { layout: saved === 'split' ? 'split' : 'unified', outputs: false };
 
     document.title = `Compare ${d.title} | nbview`;
-    app.innerHTML = `
+    setHtml(app, `
       <article class="nb diffview">
         <nav class="crumbs">${d.crumbs}</nav>
         <header class="nb-head">
@@ -3506,7 +3621,7 @@
           ${d.note ? `<p class="hint">${d.note}</p>` : ''}
         </header>
         <div id="d-body" class="diff"></div>
-      </article>`;
+      </article>`);
     const labels = app.querySelector('.dlabels');
     labels.append(mk('span', 'dl-del', d.labelA), document.createTextNode(' to '), mk('span', 'dl-add', d.labelB));
 
@@ -4591,7 +4706,7 @@
   });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
-    for (const m of document.querySelectorAll('.menu[open]')) { m.open = false; m.querySelector('summary').focus(); }
+    for (const m of document.querySelectorAll('.menu[open]')) { m.open = false; const s = m.querySelector('summary'); if (s) s.focus(); }
   });
 
   // Theme toggle: follows the system until the user picks one, then remembers it.

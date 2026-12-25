@@ -2,7 +2,7 @@
 // (set CHROMIUM_PATH to use an existing Chromium; set BROWSER=firefox or BROWSER=webkit to test another engine). Everything runs offline against a local server.
 const fs = require('fs');
 const path = require('path');
-const { start, stop, open, state, visibleCopy, nb, md, code, hostOf } = require('./harness');
+const { refused, start, stop, open, state, visibleCopy, nb, md, code, hostOf } = require('./harness');
 const shots = require('./png');
 
 const H = '#/github/o/r/blob/main/t.ipynb';
@@ -11,6 +11,7 @@ const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 const assert = (cond, detail) => { if (!cond) throw new Error(detail === undefined ? 'assertion failed' : typeof detail === 'string' ? detail : JSON.stringify(detail)); };
 const good = nb([md('hello')]);
+const out = html => code('1', [{ output_type: 'display_data', metadata: {}, data: { 'text/html': html } }]);
 // The viewer builds its copy in JavaScript, so the rendered page is the only place those strings can be read. Every
 // browser test hands over the text it leaves on screen and the last test below checks the lot, so a message that only
 // appears after a click is covered by whichever test made it appear.
@@ -71,6 +72,234 @@ test('xss corpus: nothing executes', () => run({
 }, async ({ page }) => {
   assert(await page.evaluate(() => window.__pwn === undefined), 'a payload ran');
   assert(await page.evaluate(() => ![...document.querySelectorAll('.cells a')].some(a => /^\s*javascript:/i.test(a.getAttribute('href') || ''))), 'javascript: link survived');
+}));
+
+// Attacks on the cleaning itself: markup that is harmless when it is read once and turns into something else when the
+// browser writes it out and reads it again, which is what a saved .html export does.
+const BOOM = n => `window.__pwn=(window.__pwn||[]).concat('${n}')`;
+const ATTACKS = {
+  'math-mglyph': b => `<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=x onerror=${b}&gt;">`,
+  'math-annotation': b => `<math><annotation-xml encoding="text/html"><style><img src=x onerror="${b}"></style></annotation-xml></math>`,
+  'math-in-form': b => `<form><math><mtext></form><form><mglyph><style></math><img src=x onerror="${b}">`,
+  'svg-style': b => `<svg><style><img src=x onerror="${b}"></style></svg>`,
+  'svg-p-style': b => `<svg></p><style><a id="</style><img src=x onerror=${b}>">`,
+  'svg-title-html': b => `<svg><title><style><img src="</style><img src=x onerror='${b}'>"></title></svg>`,
+  'svg-foreign': b => `<svg><foreignObject><body onload="${b}"><iframe srcdoc="<script>parent.${b}</script>"></iframe></foreignObject></svg>`,
+  'svg-script': b => `<svg><script>${b}</script><script href="data:text/javascript,${b}"/></svg>`,
+  'svg-use-data': b => `<svg><use href="data:image/svg+xml,<svg id='x' xmlns='http://www.w3.org/2000/svg'><image href='1' onerror='${b}'/></svg>#x"/></svg>`,
+  'svg-animate-href': b => `<svg><a><animate attributeName="href" values="javascript:${b}"/><text y="20">x</text></a></svg>`,
+  'svg-animate-onbegin': b => `<svg><animate onbegin="${b}" attributeName="x" dur="1s"/><set onbegin="${b}" attributeName="x"/></svg>`,
+  'noscript': b => `<noscript><p title="</noscript><img src=x onerror=${b}>">`,
+  'template': b => `<template><img src=x onerror="${b}"></template>`,
+  'template-shadow': b => `<div><template shadowrootmode="open"><img src=x onerror="${b}"></template></div>`,
+  'textarea': b => `<textarea><p title="</textarea><img src=x onerror=${b}>"></textarea>`,
+  'xmp': b => `<xmp><p title="</xmp><img src=x onerror=${b}>"></xmp>`,
+  'noembed': b => `<noembed><p title="</noembed><img src=x onerror=${b}>">`,
+  'comment': b => `<!--<img src="--><img src=x onerror=${b}//">`,
+  'comment-bang': b => `<!-- --!><img src=x onerror=${b}> -->`,
+  'cdata': b => `<svg><![CDATA[</svg><img src=x onerror=${b}>]]></svg>`,
+  'nested-forms': b => `<div><form><div></form><form></div><img src=x onerror="${b}"></form></div>`,
+  'deep-nesting': b => `${'<div>'.repeat(600)}<table><td><svg><desc><img src=x onerror="${b}">`,
+  'css-close-style': b => `<style>.a::before{content:"\\3c /style>\\3c img src=x onerror=${b}>"}</style><p class="a">x</p>`,
+  'css-selector-close': b => `<style>[title="\\3c /style>\\3c img src=x onerror=${b}>"]{color:red}</style>x`,
+  'css-attr-close': b => `<p style="font-family:'\\3c /style>\\3c img src=x onerror=${b}>'">x</p>`,
+  'attr-lt': b => `<a title="<style></style><img src=x onerror=${b}>" id="</title><img src=x onerror=${b}>">x</a>`,
+  'clobber': b => `<form id="x"><input name="attributes"><input name="nodeName"><input name="childNodes"></form><a id="DOMPurify"></a><a id="marked" name="parse"></a><img src=x onerror="${b}">`,
+  'custom-element': b => `<x-y is="z" onfocus="${b}" autofocus tabindex="1">x</x-y>`,
+  'handlers': b => `<details open ontoggle="${b}"><summary>x</summary></details><video onloadstart="${b}"><source onerror="${b}"></video><p onanimationstart="${b}" style="animation:a 1s">x</p>`,
+  'iframe-kinds': b => `<iframe src="javascript:parent.${b}"></iframe><object data="data:text/html,x"></object><embed src="javascript:${b}"><frameset onload="${b}">`,
+  'script-kinds': b => `<script>${b}</script><SCRIPT SRC="data:text/javascript,${b}"></SCRIPT><scr<script>ipt>${b}</script>`,
+  'link-kinds': b => `<a class="boom" href="javascript:${b}">x</a><a class="boom" href="&#1;java&#10;script:${b}">x</a><a class="boom" href="data:text/html,x">x</a><svg><a class="boom" xlink:href="javascript:${b}"><text>x</text></a></svg><map name="m"><area class="boom" href="javascript:${b}"></map>`,
+};
+
+test('attack corpus: nothing runs in an output, in markdown, in a widget, or in the exported file', async () => {
+  const cells = Object.entries(ATTACKS).flatMap(([name, make]) => [
+    code('1', [{ output_type: 'display_data', metadata: {}, data: { 'text/html': make(BOOM('html-' + name)) } }]),
+    md(make(BOOM('md-' + name))),
+  ]);
+  const VIEW = 'application/vnd.jupyter.widget-view+json';
+  const state = {};
+  Object.entries(ATTACKS).forEach(([name, make], i) => {
+    const v = make(BOOM('widget-' + name));
+    state['w' + i] = { model_name: i % 2 ? 'HTMLMathModel' : 'HTMLModel', model_module: '@jupyter-widgets/controls', state: { value: v, description: v } };
+    cells.push(code('1', [{ output_type: 'display_data', metadata: {}, data: { [VIEW]: { model_id: 'w' + i } } }]));
+  });
+  // An attachment's type and content are pasted into the markdown, so they are as untrusted as the rest.
+  cells.push({ ...md('![x](attachment:a.png)\n\n<img src="attachment:b.png">'), attachments: {
+    'a.png': { [`image/png,x" onerror="${BOOM('attachment-type')}`]: 'AAAA' },
+    'b.png': { 'image/png': `AAAA" onerror="${BOOM('attachment-data')}` },
+  } });
+  const notebook = u => ({ body: { nbformat: 4, nbformat_minor: 5, metadata: { kernelspec: { language: 'python', name: 'python3' }, widgets: { 'application/vnd.jupyter.widget-state+json': { state, version_major: 2, version_minor: 0 } } }, cells } });
+  await run({ hash: H, settle: 800, raw: notebook }, async ({ page, ctx }) => {
+    const probe = p => p.evaluate(() => {
+      const root = document.querySelector('.cells');
+      for (const a of root.querySelectorAll('.boom')) a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      const bad = [];
+      for (const el of root.querySelectorAll('*')) {
+        if (/^(script|iframe|object|embed|frame|base|meta|link|form|dialog|template)$/i.test(el.tagName)) bad.push(el.tagName);
+        for (const a of el.attributes) if (/^on/i.test(a.name) || (/href$/.test(a.name) && /^\s*(?:javascript|data):/i.test(a.value) && !/^image$/i.test(el.tagName))) bad.push(`${el.tagName} ${a.name}`);
+      }
+      return { ran: window.__pwn || [], bad };
+    });
+    await page.waitForFunction(n => document.querySelectorAll('.cells > .cell').length === n, cells.length, { timeout: 20000 });
+    await page.waitForTimeout(300); // time for anything that slipped through to run
+    const s = await probe(page);
+    assert(!s.ran.length && !s.bad.length, s);
+    // The export goes through text and back. Its own policy blocks scripts, so it is removed: the content has to be clean by itself.
+    await page.click('#export-menu summary');
+    const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#export-menu [data-export="html"]')]);
+    const text = fs.readFileSync(await dl.path(), 'utf8');
+    const bare = text.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, '');
+    assert(bare !== text, 'the export has no policy to remove');
+    const saved = await ctx.newPage();
+    await saved.route('**/*', r => (/bare\.html$/.test(r.request().url()) ? r.fulfill({ contentType: 'text/html; charset=utf-8', body: bare }) : r.fulfill({ status: 404, body: '' })));
+    await saved.goto('https://saved.example/bare.html');
+    await saved.waitForTimeout(400);
+    const e = await probe(saved);
+    assert(!e.ran.length && !e.bad.length, { exported: e });
+    await page.close(); // the payloads shown as text are not site copy
+  });
+});
+
+test('a notebook cannot use the page\'s own ids, classes or state', () => run({
+  hash: H, settle: 500, api: () => ({ body: [] }),
+  raw: nb([
+    out('<div id="cells">a</div><p id="settings" class="btn primary findbar error-box cell">b</p><details class="menu ref-menu" open><div class="ref-list"></div></details><dialog open>c</dialog>'),
+    out('<i class="plotly-frame">x</i>'.repeat(9) + '<p data-export="html" data-jump-cell="1" data-nbv-src="x" tabindex="3" popover>d</p><style>.btn{color:rgb(1, 2, 3)} .mine{color:rgb(4, 5, 6)}</style><b class="btn">e</b><i class="mine">f</i>'),
+  ]),
+}, async ({ page, requests, errors }) => {
+  const s = await page.evaluate(() => {
+    const cells = document.querySelector('.cells');
+    return {
+      ids: ['cells', 'settings'].map(i => document.querySelectorAll(`[id="${i}"]`).length),
+      classes: ['btn.primary', 'findbar', 'error-box', 'menu', 'plotly-frame', 'cell .cell'].filter(c => cells.querySelector('.' + c)),
+      attrs: [...cells.querySelectorAll('.html-out *')].flatMap(e => e.getAttributeNames()).filter(n => /^data-|tabindex|popover/.test(n)),
+      dialog: Boolean(cells.querySelector('dialog')),
+      colors: ['b', 'i:last-child'].map(q => getComputedStyle([...document.querySelectorAll('.html-out')][1].querySelector(q)).color),
+    };
+  });
+  assert(s.ids.join() === '1,1' && !s.classes.length && !s.attrs.length && !s.dialog, s);
+  assert(s.colors.join() === 'rgb(1, 2, 3),rgb(4, 5, 6)', 'the notebook lost its own styles: ' + s.colors);
+  assert(requests.every(u => hostOf(u) === 'raw.githubusercontent.com'), requests);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('?');
+  assert(await page.evaluate(() => document.getElementById('shortcuts-dialog').open), 'the keyboard shortcuts stopped working');
+  assert(!errors.length, errors);
+}));
+
+test('ids still work inside a notebook: links, tables, labels, SVG and Styler colours', () => run({
+  hash: H, settle: 400,
+  raw: nb([
+    md('[one](#sec-one) [two](#Second-Heading) [three](#links) [four](#settings) [home](#/)\n\n<a name="sec-one"></a>\n\n' + 'filler\n\n'.repeat(60)),
+    md('## Second Heading\n\n' + 'filler\n\n'.repeat(60) + '<h3 id="links">Three</h3>\n\n' + 'filler\n\n'.repeat(60)),
+    out('<style>#T_ab_row0_col0, [id="T_cd"] { color: rgb(9, 8, 7) } #T_ab .col\\.x:not(#other) { color: rgb(7, 8, 9) } td[title="#no .btn"] { color: rgb(5, 5, 5) }</style><table id="T_ab" aria-describedby="cap note"><caption id="cap">c</caption><tr><td id="T_ab_row0_col0">1</td><td id="T_cd">2</td><td class="col.x">3</td><td title="#no .btn">4</td></tr></table><p id="note">n</p><p><a href="#links">inside</a> <a href="https://example.org/">away</a></p>'),
+    out('<svg width="40" height="20"><defs><linearGradient id="g"><stop stop-color="red"/></linearGradient></defs><rect width="9" height="9" fill="url(#g)"/></svg>'),
+  ]),
+}, async ({ page }) => {
+  const s = await page.evaluate(() => {
+    const at = q => document.querySelector('.cells ' + q);
+    const has = v => Boolean(document.getElementById(v));
+    const t = at('table');
+    return {
+      colors: [...t.querySelectorAll('td')].map(c => getComputedStyle(c).color),
+      caption: t.getAttribute('aria-describedby').split(' ').every(has),
+      fill: has(/#([^)"']+)/.exec(at('svg > rect').getAttribute('fill'))[1]),
+      home: [...document.querySelectorAll('.cells a')].find(a => a.textContent === 'home').getAttribute('href'),
+      away: [...document.querySelectorAll('.html-out a')].map(a => a.target),
+    };
+  });
+  assert(s.colors.join('|') === 'rgb(9, 8, 7)|rgb(9, 8, 7)|rgb(7, 8, 9)|rgb(5, 5, 5)', s.colors);
+  assert(s.caption && s.fill && s.home === '#/', s);
+  assert(s.away.join() === ',_blank', 'a link inside the output left the page: ' + s.away);
+  await page.emulateMedia({ reducedMotion: 'reduce' }); // a jump lands at once, so the next one cannot overlap it
+  const jump = async (label, target) => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.evaluate(x => [...document.querySelectorAll('.cells a')].find(a => a.textContent === x).click(), label);
+    if (!target) { await page.waitForTimeout(400); return page.evaluate(() => window.scrollY); }
+    await page.waitForFunction(q => { const r = [...document.querySelectorAll('.cells ' + q)].pop().getBoundingClientRect(); return r.top > -5 && r.top < 200; }, target, { timeout: 5000 });
+    return 0;
+  };
+  await jump('two', 'h2');
+  await jump('three', 'h3');
+  await jump('inside', 'h3');
+  assert(await jump('four') === 0, 'a link reached the page\'s own dialog');
+  assert(await page.evaluate(() => location.hash) === H, 'a link inside the notebook changed the address');
+}));
+
+test('markdown: an unclosed link or font stays in its own cell', () => run({
+  hash: H, settle: 400, raw: nb([md('one'), md('<font color="red">two <a href="https://evil.example/">x'), md('three'), md('four <b>five</b>')]),
+}, async ({ page }) => {
+  const n = await page.evaluate(() => [...document.querySelectorAll('.cell')].map(c => c.querySelectorAll('font, .prose a').length));
+  assert(n[1] > 0 && !n[0] && !n[2] && !n[3], n);
+}));
+
+test('the chart frame cannot sign the reader in or steer the page', () => run({
+  hash: H, settle: 300, serviceWorkers: 'block',
+  raw: nb([code('1', [{ output_type: 'display_data', metadata: {}, data: { 'application/vnd.plotly.v1+json': { data: [{ y: [1, 2] }], layout: {} } } }])]),
+}, async ({ page }) => {
+  await page.click('.plotly-run');
+  await page.waitForFunction(() => /running/.test(document.querySelector('.plotly-ui .note').textContent), null, { timeout: 20000 });
+  const frame = page.frames().find(f => /sandbox\/plotly/.test(f.url()));
+  await frame.evaluate(() => {
+    for (const m of [{ type: 'nbv-token', token: 'ghu_planted' }, { type: 'nbv-signin-error', error: 'Paste your password' }, 'x', null, { type: 'error' }]) window.parent.postMessage(m, '*');
+  });
+  await page.waitForFunction(() => !document.querySelector('.plotly-frame'), null, { timeout: 5000 }); // the last message, its own failure, is the one it may send
+  const s = await page.evaluate(() => ({ token: localStorage.getItem('nbv.token'), dialog: document.getElementById('settings').open }));
+  assert(s.token === null && !s.dialog, s);
+}));
+
+test('the page only accepts HTML and scripts from its own two doors', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'app.js'), 'utf8');
+  const writes = src.match(/\.(?:innerHTML|outerHTML|srcdoc)\s*\+?=[^=].*|insertAdjacentHTML|document\.write|createContextualFragment|parseFromString/g) || [];
+  assert(writes.length === 2 && writes.every(w => w.includes('trusted.createHTML(')), 'HTML is written outside setHtml and setTokens: ' + writes.join(' | '));
+  const before = refused.length;
+  await run({ hash: H, raw: good, settle: 200 }, async ({ page }) => {
+    const s = await page.evaluate(() => {
+      if (!window.trustedTypes) return null;
+      const refuses = fn => { try { fn(); return false; } catch { return true; } };
+      return {
+        html: refuses(() => { document.createElement('div').innerHTML = '<b>x</b>'; }),
+        script: refuses(() => { document.createElement('script').src = '/assets/js/app.js'; }),
+        worker: refuses(() => { trustedTypes.createPolicy('nbview', { createHTML: x => x }); }),
+        policy: refuses(() => { trustedTypes.createPolicy('mine', { createHTML: x => x }); }),
+        fallback: refuses(() => { trustedTypes.createPolicy('default', { createHTML: x => x }); }),
+      };
+    });
+    assert(s === null || Object.values(s).every(Boolean), s);
+    assert(s !== null || process.env.BROWSER === 'firefox', 'this browser has no Trusted Types, so nothing was checked');
+    await page.waitForTimeout(100);
+  });
+  refused.length = before; // asked for above
+});
+
+test('a name the page forgot to escape still cannot run anything', () => run({ hash: '', settle: 200 }, async ({ ctx }) => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'app.js'), 'utf8');
+  const helper = src.slice(src.indexOf('  const LIBRARY = '), src.indexOf('  const enc = '));
+  assert(/function setHtml/.test(helper) && /function setTokens/.test(helper), 'the helpers moved');
+  const page = await ctx.newPage(); // a blank page: no policy, so only the helper stands in the way
+  const s = await page.evaluate(async code => {
+    const { setHtml, setTokens, trusted } = new Function(`${code}; return { setHtml, setTokens, trusted };`)();
+    const bad = '<img src=x onerror="window.__pwn=1"><script>window.__pwn=2</scr' + 'ipt><iframe srcdoc="<script>parent.__pwn=3</scr' + 'ipt>"></iframe><a href=" java\nscript:window.__pwn=4">x</a><svg onload="window.__pwn=5"></svg><style>*{color:red}</style><a href="/ok" class="btn">fine</a>';
+    const res = {};
+    for (const [k, fn] of [['html', setHtml], ['tokens', setTokens]]) {
+      const el = document.body.appendChild(document.createElement('div'));
+      fn(el, bad);
+      for (const a of el.querySelectorAll('a')) if (!a.getAttribute('href')) a.click();
+      res[k] = el.innerHTML;
+    }
+    const code2 = document.createElement('pre');
+    setTokens(code2, '<span class="k">def</span> f &lt;b&gt;');
+    res.code = code2.innerHTML;
+    res.libs = ['assets/vendor/katex/katex.min.js', 'https://evil.example/x.js', '//evil.example/x.js', 'assets/vendor/../../x.js', 'data:text/javascript,1'].map(u => { try { trusted.createScriptURL(u); return true; } catch { return false; } });
+    await new Promise(r => setTimeout(r, 200));
+    res.ran = window.__pwn;
+    res.typed = Boolean(window.trustedTypes);
+    return res;
+  }, helper);
+  assert(s.ran === undefined, 'ran: ' + s.ran);
+  for (const k of ['html', 'tokens']) assert(!/onerror|onload|<script|<iframe|<style|javascript|java\n/.test(s[k]) && /<a href="\/ok" class="btn">fine<\/a>/.test(s[k]), s[k]);
+  assert(s.code === '<span class="k">def</span> f &lt;b&gt;', s.code);
+  assert(!s.typed || s.libs.join() === 'true,false,false,false,false', s.libs);
 }));
 
 // Every way HTML, SVG or CSS can name a file the browser fetches by itself. Each address carries its own name, so a
@@ -207,17 +436,18 @@ test('the request guard leaves ordinary notebook content alone', () => run({
   other: () => ({ body: '', type: 'image/png' }),
 }, async ({ page, requests }) => {
   const r = await page.evaluate(() => {
-    const rect = document.querySelector('#pic a rect');
+    const byId = id => document.getElementById('user-content-' + id);
+    const rect = byId('pic').querySelector('a rect');
     return {
-      rel: document.querySelector('.cells img[alt="rel"]').src, abs: document.querySelector('#abs').src,
+      rel: document.querySelector('.cells img[alt="rel"]').src, abs: byId('abs').src,
       video: document.querySelector('.cells video').getAttribute('src'), blocked: document.querySelectorAll('.cells .img-blocked').length,
-      fill: rect.getAttribute('fill'), clip: rect.getAttribute('clip-path'), grad: document.querySelector('#g1').getAttribute('xlink:href'),
-      svgLink: document.querySelector('#pic a').getAttribute('xlink:href'), link: document.querySelector('.cells .prose a').getAttribute('href'),
+      fill: rect.getAttribute('fill'), clip: rect.getAttribute('clip-path'), grad: byId('g1').getAttribute('xlink:href'),
+      svgLink: byId('pic').querySelector('a').getAttribute('xlink:href'), link: document.querySelector('.cells .prose a').getAttribute('href'),
       td: getComputedStyle(document.querySelector('.html-out td')).color, border: getComputedStyle(document.querySelector('.html-out table')).borderTopWidth,
     };
   });
   assert(r.rel === 'https://raw.githubusercontent.com/o/r/main/img/plot.png' && /user-images/.test(r.abs) && /x\.mp4$/.test(r.video) && r.blocked === 0, r);
-  assert(r.fill === 'url(#g1)' && r.clip === "url('#c1')" && r.grad === '#g0' && r.svgLink === 'https://example.com/svg' && r.link === 'https://example.com/page', r);
+  assert(r.fill === 'url(#user-content-g1)' && r.clip === "url('#user-content-c1')" && r.grad === '#user-content-g0' && r.svgLink === 'https://example.com/svg' && r.link === 'https://example.com/page', r);
   assert(r.td === 'rgb(1, 2, 3)' && r.border === '2px', r);
 }));
 
@@ -2604,7 +2834,9 @@ test('smarter embeds: dialog updates snippet options live, and embed mode filter
   });
 
   // Real embed-boot.js inside a same-origin iframe posts nbview:height to its parent.
-  await run({ hash: '#/', settle: 300 }, async ({ page }) => {
+  await run({ hash: '#/', settle: 300, serviceWorkers: 'block' }, async ({ page, ctx, base }) => {
+    await ctx.route('**/host.html', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><title>host</title><body></body>' })); // somebody else's page, without this site's policy
+    await page.goto(base + '/host.html');
     const msg = await page.evaluate(() => new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('no nbview:height message received')), 3000);
       window.addEventListener('message', e => {
@@ -2727,6 +2959,9 @@ test('harness: the worker can still fetch the site once it takes over', () => ru
 
 /* ---------- typography ---------- */
 
+test('harness: the Trusted Types policy turned nothing away in this run', () => {
+  assert(!refused.length, `${refused.length} refused: ${[...new Set(refused)].slice(0, 3).join(' | ')}`);
+});
 test('viewer copy: the interface reads like the docs', () => {
   assert(!copyStrays.length, [
     'Straight punctuation in the text the viewer renders:',

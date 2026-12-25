@@ -24,7 +24,10 @@ try {
 try {
   if ('serviceWorker' in navigator && window.top === window.self && !/^\/(?:embed|auth)(?:\/|$)/.test(location.pathname)) {
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('/sw.js').catch(function () { /* offline support is optional */ });
+      // The site's policy (Trusted Types) wants a script address vouched for. This one only ever vouches for the worker.
+      var worker = '/sw.js';
+      if (window.trustedTypes) worker = trustedTypes.createPolicy('nbview-boot', { createScriptURL: function () { return '/sw.js'; } }).createScriptURL('');
+      navigator.serviceWorker.register(worker).catch(function () { /* offline support is optional */ });
     });
   }
 } catch (e) { /* an old browser, or no worker support */ }
