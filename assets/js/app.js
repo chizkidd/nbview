@@ -200,8 +200,15 @@
     try { sessionStorage.setItem('nbv.c:' + path, JSON.stringify({ t: Date.now(), d, e: etag || '' })); } catch { /* storage full or unavailable */ }
   }
 
+  // Signing in through the GitHub App ends by itself after eight hours. From then on the reader counts as signed out:
+  // sending the dead token would get public repos refused as well.
+  const signInEnded = () => { const exp = Number(store.get('nbv.exp')); return Boolean(exp) && Date.now() >= exp; };
+  const installUrl = () => { const u = String(store.get('nbv.install') || ''); return /^https:\/\/github\.com\/apps\/[a-z0-9-]+\/installations\/new$/i.test(u) ? u : ''; };
+  const appSignedIn = () => Boolean(store.get('nbv.token') && store.get('nbv.oauth') && installUrl()) && !signInEnded();
+
   // The saved token, checked for characters that cannot appear in one (usually an invisible space from copying).
   function tokenOf() {
+    if (signInEnded()) return '';
     const token = store.get('nbv.token');
     if (token && !TOKEN_OK.test(String(token))) {
       throw new ViewError('The saved GitHub token looks wrong', 'It contains a character a token cannot have, often an invisible space picked up when copying. Enter it again.', { token: true });
@@ -251,15 +258,22 @@
       throw new ViewError('Token rejected', "GitHub didn’t accept the saved token. Update or remove it.", { token: true });
     }
     if (res.status === 403) {
-      throw new ViewError('No access to this repository', 'The saved token cannot read it. Give the token Contents: Read access to this repo.', { token: true });
+      throw noAccess();
     }
     if (res.status === 404) {
+      if (appSignedIn() || signInEnded()) throw new ViewError('Not found', `That repo, branch or folder doesn’t exist, or nbview can’t see it. ${accessHint()}`, { token: true, access: true });
       throw new ViewError('Not found', "That repo, branch or folder doesn’t exist, or the saved token can’t see it. For a private repo, give the token Contents: Read access.");
     }
     throw new ViewError(`GitHub returned ${res.status}`, 'The request was refused. Try again in a moment.');
   }
 
-  const privateHint = 'If the repository is private, add a GitHub token with Contents: Read access to it.';
+  // What to do about a repository that may be private, which depends on how the reader is signed in.
+  const accessHint = () => (appSignedIn() ? 'If the repository is private, choose it for nbview on GitHub and come back. An organization’s repository may need an owner’s approval.'
+    : signInEnded() ? 'Your GitHub sign-in has ended, so if the repository is private, sign in again.'
+    : 'If the repository is private, add a GitHub token with Contents: Read access to it.');
+
+  const noAccess = () => new ViewError('No access to this repository', appSignedIn() ? accessHint()
+    : 'The saved token cannot read it. Give the token Contents: Read access to this repo.', { token: true, access: true });
 
   // A failed raw or Contents API response, as the error the page should show.
   function ghTextError(r, title, detail, opts) {
@@ -271,7 +285,7 @@
       return new ViewError('GitHub rate limit reached', `Try again in about ${mins} min. A token raises the limit to 5,000 requests an hour.`, { token: true });
     }
     if (r.status === 403) {
-      return new ViewError('No access to this repository', 'The saved token cannot read it. Give the token Contents: Read access to this repo.', { token: true });
+      return noAccess();
     }
     if (r.status === 404) return new ViewError(title, detail, opts);
     return new ViewError(`Request failed (${r.status})`, 'The server refused the request. Try again in a moment.');
@@ -437,17 +451,20 @@
   function renderError(e) {
     const title = e.title || 'Something went wrong';
     const detail = e.detail || e.message || 'An unexpected error occurred.';
+    const choose = e.opts && e.opts.access && appSignedIn();
     app.innerHTML = `
       <div class="error-box" role="alert">
         <h1>${esc(title)}</h1>
         <p>${esc(detail)}</p>
         <div class="toolbar">
-          ${e.opts && e.opts.token ? '<button class="btn primary" id="err-token" type="button">Add GitHub token</button>' : ''}
+          ${choose ? `<a class="btn primary" id="err-repos" href="${esc(installUrl())}" target="_blank" rel="noopener">Choose repositories</a>`
+            : e.opts && e.opts.token ? `<button class="btn primary" id="err-token" type="button">${signInEnded() ? 'Sign in again' : 'Add GitHub token'}</button>` : ''}
           <a class="btn" href="#/">Back to start</a>
         </div>
       </div>`;
     const b = document.getElementById('err-token');
     if (b) b.addEventListener('click', openSettings);
+    if (choose) document.getElementById('err-repos').addEventListener('click', refreshOnReturn);
     if (!(e instanceof ViewError)) console.error(e);
   }
 
@@ -629,16 +646,41 @@
     return apply;
   }
 
+  const OWN_REPOS = '/user/repos?affiliation=owner&per_page=100&sort=updated';
+
+  // Repositories are picked in a GitHub tab. Coming back from it reloads a view the new choice may have changed.
+  let awaitingReturn = false;
+  function refreshOnReturn() {
+    if (awaitingReturn) return;
+    awaitingReturn = true;
+    const back = () => {
+      if (document.visibilityState !== 'visible') return;
+      document.removeEventListener('visibilitychange', back);
+      awaitingReturn = false;
+      const none = document.getElementById('oauth-none');
+      if (none) none.hidden = true;
+      try { sessionStorage.removeItem('nbv.c:' + OWN_REPOS); } catch { /* storage unavailable */ }
+      if (app.querySelector('.error-box, #list-repos')) route();
+    };
+    document.addEventListener('visibilitychange', back);
+  }
+
   async function viewUser(owner, id) {
     showLoading(`Loading repositories for ${owner}`);
     // /users/:owner/repos is public-only, even for the signed-in account itself, so ask the authenticated
     // endpoint when the saved token belongs to this owner. The login is cached with the token.
     const me = await whoami();
     const own = Boolean(me) && me.toLowerCase() === owner.toLowerCase();
-    let repos = await gh(own
-      ? '/user/repos?affiliation=owner&per_page=100&sort=updated'
-      : `/users/${encodeURIComponent(owner)}/repos?per_page=100&sort=updated`);
+    const publicList = `/users/${encodeURIComponent(owner)}/repos?per_page=100&sort=updated`;
+    const viaApp = own && appSignedIn();
+    // The App only answers for the repositories picked for it, so the public ones are asked for as well.
+    const [listed, open] = await Promise.all([gh(own ? OWN_REPOS : publicList), viaApp ? gh(publicList).catch(() => []) : []]);
     if (stale(id)) return;
+    let repos = listed;
+    if (viaApp && Array.isArray(listed) && Array.isArray(open)) {
+      const byName = new Map([...listed, ...open].filter(r => r && r.full_name).map(r => [r.full_name, r]));
+      repos = [...byName.values()].sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || ''))).slice(0, 100);
+    }
     if (!Array.isArray(repos)) throw new ViewError('Unexpected answer from GitHub', 'The repository list was not in the expected format. Try again later.');
     repos = repos.filter(r => r && typeof r.name === 'string' && r.owner && typeof r.owner.login === 'string');
     document.title = `${owner} | nbview`;
@@ -650,7 +692,7 @@
         <nav class="crumbs"><a href="#/">Home</a><span class="sep">/</span><span aria-current="page">${esc(owner)}</span></nav>
         <header class="page-head">
           <h1>${esc(owner)}</h1>
-          <div class="toolbar"><a class="btn" href="https://github.com/${encodeURIComponent(owner)}" target="_blank" rel="noopener">View on GitHub</a></div>
+          <div class="toolbar"><a class="btn" href="https://github.com/${encodeURIComponent(owner)}" target="_blank" rel="noopener">View on GitHub</a>${viaApp ? `<a class="btn" id="list-repos" href="${esc(installUrl())}" target="_blank" rel="noopener">Choose private repositories</a>` : ''}</div>
           <p class="count" id="list-count">${baseCount}</p>
         </header>
         ${repos.length >= 8 ? '<div class="list-controls"><input type="search" id="list-filter" class="list-filter" placeholder="Filter repositories" aria-label="Filter repositories" autocomplete="off" spellcheck="false"></div>' : ''}
@@ -662,6 +704,7 @@
             <span class="size">${r.private ? '<span class="tag">private</span>' : ''}${r.language === 'Jupyter Notebook' ? '<span class="tag">notebooks</span>' : esc(r.language || '')}</span>
           </li>`).join('')}</ul><p class="empty" id="list-empty" hidden>No matching repositories.</p>` : `<p class="empty">${esc(owner)} has no ${own ? '' : 'public '}repositories.</p>`}
       </div>`;
+    if (viaApp) document.getElementById('list-repos').addEventListener('click', refreshOnReturn);
     setupListFilter({
       input: document.getElementById('list-filter'),
       list: document.getElementById('listing'),
@@ -821,7 +864,7 @@
       .filter(n => n && n.type === 'blob' && typeof n.path === 'string' && isNbName(n.path))
       .sort(byPath);
 
-    const token = Boolean(store.get('nbv.token'));
+    const token = Boolean(store.get('nbv.token')) && !signInEnded();
     const overCap = token && files.length > NBC_DATE_MAX;
     let dates = null;
     if (token && files.length && !overCap) {
@@ -993,7 +1036,7 @@
         else throw new ViewError("Couldn’t load the file", 'The network request failed. Check your connection and try again.');
       }
       if (!text) {
-        if (r.text == null) throw ghTextError(r, 'Notebook not found', `Check the path and branch. ${privateHint}`, { token: true });
+        if (r.text == null) throw ghTextError(r, 'Notebook not found', `Check the path and branch. ${accessHint()}`, { token: true, access: true });
         if (r.ref && r.path) { src.ref = r.ref; src.path = r.path; }
         text = r.text;
       }
@@ -3007,7 +3050,7 @@
       throw new ViewError("Couldn’t load a version", e && e.name === 'TimeoutError' ? 'The server took too long to answer.' : 'The network request failed. Check your connection and try again.');
     }
     if (r.text == null) {
-      if (r.status === 404) throw ghTextError(r, `Not found at ${shortRef(ref)}`, `The file ${path} doesn’t exist at “${ref}”, or that branch, tag or commit doesn’t exist. ${privateHint}`, { token: true });
+      if (r.status === 404) throw ghTextError(r, `Not found at ${shortRef(ref)}`, `The file ${path} doesn’t exist at “${ref}”, or that branch, tag or commit doesn’t exist. ${accessHint()}`, { token: true, access: true });
       throw ghTextError(r);
     }
     return parseCells(r.text, shortRef(ref));
@@ -3136,7 +3179,7 @@
         throw new ViewError(`Couldn’t load ${label}`, e && e.name === 'TimeoutError' ? 'The server took too long to answer.' : 'The network request failed. Check your connection and try again.');
       }
       if (r.text == null) {
-        if (r.status === 404) throw ghTextError(r, `Not found: ${label}`, `Check the link, branch and path. ${privateHint}`, { token: true });
+        if (r.status === 404) throw ghTextError(r, `Not found: ${label}`, `Check the link, branch and path. ${accessHint()}`, { token: true, access: true });
         throw ghTextError(r);
       }
       return parseCells(r.text, label);
@@ -3970,15 +4013,22 @@
   // The account name is stored with the token, so naming it costs one request per sign-in, not one per load.
   const shortLogin = login => (login.length > 14 ? login.slice(0, 13) + '…' : login);
 
+  let endTimer = 0;
+
   function syncSettingsBtn() {
     const hasToken = Boolean(store.get('nbv.token'));
-    const stale = hasToken && Boolean(store.get('nbv.stale'));
+    const ended = signInEnded();
+    const stale = ended || (hasToken && Boolean(store.get('nbv.stale')));
+    clearTimeout(endTimer);
+    const left = Number(store.get('nbv.exp')) - Date.now();
+    if (left > 0) endTimer = setTimeout(syncSettingsBtn, Math.min(left + 500, 2 ** 31 - 1));
     const signedIn = hasToken && !stale && Boolean(store.get('nbv.oauth'));
     const login = signedIn ? String(store.get('nbv.login') || '') : '';
     settingsBtn.textContent = stale ? 'Sign in again'
       : login ? '@' + shortLogin(login)
       : signedIn ? 'Signed in' : hasToken ? 'Token saved' : 'Private repos';
-    settingsBtn.title = stale ? 'GitHub no longer accepts the saved token. Sign in again or paste a new one.'
+    settingsBtn.title = ended ? 'Your GitHub sign-in has ended. Sign in again to open private repos.'
+      : stale ? 'GitHub no longer accepts the saved token. Sign in again or paste a new one.'
       : login ? `Signed in as ${login}`
       : signedIn ? 'Signed in with GitHub'
       : hasToken ? 'A GitHub token is saved in this browser'
@@ -3988,7 +4038,7 @@
   // The account behind the saved token, cached beside it: one request per token, not one per view.
   // The repository list uses it to choose the public or the authenticated endpoint.
   async function whoami() {
-    if (!store.get('nbv.token')) return '';
+    if (!store.get('nbv.token') || signInEnded()) return '';
     const cached = store.get('nbv.login');
     if (cached) return String(cached);
     try {
@@ -4004,13 +4054,14 @@
   // outage, the rate limit) leaves the label alone.
   async function checkSavedToken() {
     const token = store.get('nbv.token');
-    if (!token) return;
+    if (!token || signInEnded()) return;
     let res;
     try {
       res = await fetch('https://api.github.com/user', {
         headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` },
       });
     } catch { return; /* offline: what the button says is still the best guess */ }
+    if (store.get('nbv.token') !== token) return; // replaced meanwhile, and this answer is about the old one
     if (res.status === 401) {
       store.set('nbv.stale', true);
       syncSettingsBtn();
@@ -4027,10 +4078,12 @@
   }
 
   function openSettings() {
-    tokInput.value = store.get('nbv.token') || '';
+    // Only a pasted token is shown for editing. One from signing in is replaced by signing in again.
+    tokInput.value = store.get('nbv.oauth') ? '' : store.get('nbv.token') || '';
     tokError.hidden = true;
     hideSignInError();
-    showStaleToken(Boolean(store.get('nbv.token')) && Boolean(store.get('nbv.stale')));
+    showStaleToken(signInEnded() || (Boolean(store.get('nbv.token')) && Boolean(store.get('nbv.stale'))));
+    syncRepoChoice(false);
     // Clearing is one action, so its label says which one it means here.
     clearBtn.textContent = store.get('nbv.oauth') ? 'Sign out' : 'Remove token';
     dlg.showModal();
@@ -4041,6 +4094,62 @@
   // Sign in with GitHub: the whole block appears only when the deployment has an OAuth app configured
   // (functions/auth). Without one the dialog is the token box, exactly as it was.
   let oauthChecked = false;
+  const oauthRepos = document.getElementById('oauth-repos');
+  const oauthInstall = document.getElementById('oauth-install');
+
+  // Signed in through the App, the dialog offers the list of repositories instead of another sign-in.
+  function syncRepoChoice(noneYet) {
+    if (!oauthRepos || !oauthBtn) return;
+    const on = appSignedIn();
+    oauthRepos.hidden = !on;
+    oauthBtn.hidden = on;
+    document.getElementById('oauth-none').hidden = !noneYet;
+    if (on) oauthInstall.href = installUrl();
+  }
+  if (oauthInstall) oauthInstall.addEventListener('click', refreshOnReturn);
+
+  // A first sign-in can read nothing private until repositories are picked, and nothing on GitHub's side says so.
+  async function askForRepos() {
+    if (!appSignedIn()) return;
+    try {
+      const res = await fetch(`${API}/user/installations?per_page=1`, {
+        headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${tokenOf()}` },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok || (await res.json()).total_count !== 0) return;
+    } catch { return; /* the dialog still has the button */ }
+    if (dlg.open || !appSignedIn()) return;
+    openSettings();
+    syncRepoChoice(true);
+    oauthInstall.focus();
+  }
+
+  // The older sign-in handed out tokens that can also write. Once this deployment has the read-only one, such a token
+  // is revoked and the reader is asked to sign in again. One that could not be revoked, and still works, is kept so the
+  // next visit can try again: forgetting it here would leave it alive with nobody able to end it.
+  async function retireClassicToken() {
+    const t = String(store.get('nbv.token') || '');
+    if (!store.get('nbv.oauth') || !t.startsWith('gho_')) return;
+    try {
+      const status = await (await fetch('/auth/status', { headers: { accept: 'application/json' } })).json();
+      if (!status || status.kind !== 'app') return;
+      const res = await revokeToken();
+      if (!(res && res.ok) && !store.get('nbv.stale')) return;
+    } catch { return; }
+    if (store.get('nbv.token') !== t) return; // signed in again meanwhile
+    store.del('nbv.token');
+    forgetSignIn();
+    store.set('nbv.oauth', true);
+    store.set('nbv.exp', 1);
+    store.set('nbv.upgraded', true);
+    syncSettingsBtn();
+    if (dlg.open) showStaleToken(true);
+  }
+
+  // Everything kept beside a token about where it came from.
+  function forgetSignIn() {
+    for (const k of ['oauth', 'stale', 'login', 'exp', 'install', 'upgraded', 'fresh']) store.del('nbv.' + k);
+  }
 
   async function checkOauth() {
     if (oauthChecked || !oauthBtn || !oauthBlock) return;
@@ -4049,9 +4158,10 @@
       const res = await fetch('/auth/status', { headers: { accept: 'application/json' } });
       const data = await res.json();
       if (!data || !data.enabled) return;
+      document.getElementById(data.kind === 'app' ? 'oauth-hint-app' : 'oauth-hint-classic').hidden = false;
       oauthBlock.hidden = false;
       // The block leads the dialog, so hand it the focus the token box was about to get.
-      if (dlg.open && document.activeElement === tokInput) oauthBtn.focus();
+      if (dlg.open && document.activeElement === tokInput) (oauthBtn.hidden ? oauthInstall : oauthBtn).focus();
     } catch { /* no Functions on this host: the token box still works */ }
   }
 
@@ -4062,17 +4172,19 @@
     if (e.data.type !== 'nbv-token') return;
     const t = String(e.data.token || '');
     if (!TOKEN_OK.test(t)) return;
+    forgetSignIn(); // a fresh token is checked like any other, and can belong to a different account
     store.set('nbv.token', t);
     store.set('nbv.oauth', true);
-    store.del('nbv.stale'); // a fresh token is checked like any other
-    store.del('nbv.login'); // a new sign-in can be a different account
-    tokInput.value = t;
+    if (Number(e.data.expiresIn) > 0) store.set('nbv.exp', Date.now() + Number(e.data.expiresIn) * 1000);
+    if (e.data.install) store.set('nbv.install', String(e.data.install));
+    tokInput.value = '';
     syncSettingsBtn();
     hideSignInError();
     checkSavedToken();
     resetSignInLabel(); // the sign-in tab may stay open after handing the token over
     if (dlg.open) dlg.close('cancel'); // the close handler must not overwrite what just arrived
     route();
+    askForRepos();
   });
 
   // Sign in with GitHub opens a tab of its own. A second click must not restart it: every /auth/login mints a
@@ -4093,7 +4205,11 @@
 
   // A token GitHub refused is reported where it is managed, so it is clear which credential needs replacing.
   function showStaleToken(on) {
-    if (staleNote) staleNote.hidden = !on;
+    if (!staleNote) return;
+    staleNote.hidden = !on;
+    staleNote.textContent = store.get('nbv.upgraded') ? 'Signing in to nbview is now read-only. Sign in again and pick the repositories it may read.'
+      : signInEnded() ? 'Your GitHub sign-in has ended. Sign in again to open private repos.'
+      : 'GitHub no longer accepts the saved token. Sign in again, or paste a new token below.';
   }
 
   // A sign-in GitHub refused says why in the dialog that started it, so the reason is not left in a popup that
@@ -4147,17 +4263,20 @@
   // Best effort: ask GitHub to revoke a sign-in token before this browser forgets it.
   function revokeToken() {
     const t = store.get('nbv.token');
-    if (!t) return;
-    fetch('/auth/logout', {
+    if (!t) return Promise.resolve(null);
+    return fetch('/auth/logout', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ access_token: t }),
-    }).catch(() => { /* forget it locally either way */ });
+    }).catch(() => null /* forget it locally either way */);
   }
 
   settingsBtn.addEventListener('click', openSettings);
   syncSettingsBtn();
-  checkSavedToken();
+  checkSavedToken().then(retireClassicToken);
+  if (store.get('nbv.fresh')) { store.del('nbv.fresh'); askForRepos(); }
+  // A timer does not run while a laptop sleeps, so the label is checked again whenever the page is looked at.
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncSettingsBtn(); });
   saveBtn.addEventListener('click', e => {
     const t = tokInput.value.trim();
     if (!t || TOKEN_OK.test(t)) { tokError.hidden = true; return; }
@@ -4172,18 +4291,15 @@
     const v = dlg.returnValue;
     if (v === 'save') {
       const t = tokInput.value.trim();
+      if (!t && store.get('nbv.oauth')) return; // the box starts empty when signed in, so this is not a sign-out
       if (t) store.set('nbv.token', t); else store.del('nbv.token');
-      store.del('nbv.oauth');
-      store.del('nbv.stale');
     } else if (v === 'clear') {
       if (store.get('nbv.oauth')) revokeToken();
       store.del('nbv.token');
-      store.del('nbv.oauth');
-      store.del('nbv.stale');
     } else {
       return;
     }
-    store.del('nbv.login'); // a pasted token carries no account name
+    forgetSignIn(); // a pasted token carries no account name and no end time
     syncSettingsBtn();
     if (app.querySelector('.error-box')) route();
   });

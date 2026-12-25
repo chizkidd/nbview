@@ -524,6 +524,9 @@ dialog {
   max-width: min(480px, calc(100vw - 2rem));
 }
 dialog::backdrop { background: rgba(10, 14, 20, 0.45); }
+.settings-form .btn[hidden] { display: none; }
+#oauth-repos { margin: 0 0 1rem; }
+#oauth-repos .hint { margin: 0.6rem 0 0; }
 .settings-form h2 { margin: 0 0 0.5rem; font-size: 1.25rem; }
 .settings-form p { margin: 0 0 1rem; color: var(--muted); font-size: 0.95rem; }
 .settings-form input {
