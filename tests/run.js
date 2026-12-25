@@ -523,9 +523,23 @@ const appSession = left => `(() => {
 })()`;
 const withAuth = async (ctx, { kind = 'app', logout = 204 } = {}) => {
   const revoked = [];
-  await ctx.route('**/auth/status', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, kind, install: kind === 'app' ? INSTALL : '' }) }));
-  await ctx.route('**/auth/logout', r => { revoked.push(JSON.parse(r.request().postData()).access_token); return r.fulfill({ status: logout, body: '' }); });
+  // Answers take a moment, as on a real network, so a check that does not wait for one fails here and not only in CI.
+  const later = () => new Promise(r => setTimeout(r, 200));
+  await ctx.route('**/auth/status', async r => { await later(); return r.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, kind, install: kind === 'app' ? INSTALL : '' }) }); });
+  await ctx.route('**/auth/logout', async r => { await later(); revoked.push(JSON.parse(r.request().postData()).access_token); return r.fulfill({ status: logout, body: '' }); });
   return revoked;
+};
+const until = async (ok, what) => {
+  for (const end = Date.now() + 5000; !ok();) {
+    assert(Date.now() < end, what);
+    await new Promise(r => setTimeout(r, 25));
+  }
+};
+const reloadAndAwait = async (page, url) => {
+  const answered = page.waitForResponse(url, { timeout: 10000 });
+  await page.reload();
+  await answered;
+  await page.waitForTimeout(200); // what the page does with the answer
 };
 const shown = (page, id) => page.evaluate(i => { const el = document.getElementById(i); return Boolean(el) && el.getClientRects().length > 0; }, id);
 const saved = (page, k) => page.evaluate(x => JSON.parse(localStorage.getItem('nbv.' + x)), k);
@@ -573,6 +587,7 @@ test('app sign-in: the dialog swaps the sign-in button for the repository list',
   await page.click('#settings-btn');
   await page.click('#settings button[value="clear"]');
   await page.waitForFunction(() => document.getElementById('settings-btn').textContent === 'Private repos');
+  await until(() => revoked.length, 'signing out did not revoke the token');
   assert(revoked.join() === 'ghu_app_test', revoked);
   for (const k of ['token', 'oauth', 'exp', 'install', 'login']) assert(await saved(page, k) === null, k + ' was left behind');
 }));
@@ -598,8 +613,7 @@ test('app sign-in: a saved read-and-write token is revoked and replaced by a new
   // GitHub could not revoke it: it stays, so the next visit can try again.
   const failed = await withAuth(ctx, { logout: 502 });
   await seed();
-  await page.reload();
-  await page.waitForTimeout(600);
+  await reloadAndAwait(page, '**/auth/logout');
   assert(failed.join() === 'gho_old' && await saved(page, 'token') === 'gho_old', 'a token that is still alive was forgotten');
   const done = await withAuth(ctx);
   await page.reload();
@@ -607,13 +621,13 @@ test('app sign-in: a saved read-and-write token is revoked and replaced by a new
   assert(done.join() === 'gho_old' && await saved(page, 'token') === null, done);
   await page.click('#settings-btn');
   assert(/now read-only/.test(await page.textContent('#token-stale')), await page.textContent('#token-stale'));
+  await page.waitForFunction(() => !document.getElementById('oauth-block').hidden, null, { timeout: 5000 });
   assert(await shown(page, 'oauth-btn'), 'no way to sign in again');
   // With only the older sign-in configured, nothing is revoked.
   const kept = await withAuth(ctx, { kind: 'oauth' });
   await page.evaluate(() => localStorage.clear());
   await seed();
-  await page.reload();
-  await page.waitForTimeout(600);
+  await reloadAndAwait(page, '**/auth/status');
   assert(!kept.length && await saved(page, 'token') === 'gho_old', 'the older sign-in lost its token');
 }));
 test('app sign-in: your own list keeps public repos the App was not given', () => run({
