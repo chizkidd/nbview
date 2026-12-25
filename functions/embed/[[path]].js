@@ -16,7 +16,7 @@ const CSP = [
   "font-src 'self' data:",
   'img-src * data: blob:',
   "manifest-src 'self'",
-  'media-src https: data: blob:',
+  'media-src https://*.githubusercontent.com data: blob:',
   'connect-src https:',
   "form-action 'none'",
   "base-uri 'none'",

@@ -40,6 +40,9 @@ async function readCopy(page) {
 }
 const run = async (opts, fn) => { const s = await open(opts); try { const value = await fn(s); await readCopy(s.page); return value; } finally { await s.ctx.close(); } };
 
+// Firefox answers a clipboard read with a Paste prompt nobody can press here, and waits for ever, so the read is bounded.
+const readClipboard = page => page.evaluate(() => Promise.race([navigator.clipboard.readText(), new Promise(r => setTimeout(r, 2000, null))])).catch(() => null);
+
 /* ---------- security ---------- */
 
 test('sanitizer: forms and overlays are removed and author CSS stays scoped to its cell', () => run({
@@ -68,6 +71,154 @@ test('xss corpus: nothing executes', () => run({
 }, async ({ page }) => {
   assert(await page.evaluate(() => window.__pwn === undefined), 'a payload ran');
   assert(await page.evaluate(() => ![...document.querySelectorAll('.cells a')].some(a => /^\s*javascript:/i.test(a.getAttribute('href') || ''))), 'javascript: link survived');
+}));
+
+// Every way HTML, SVG or CSS can name a file the browser fetches by itself. Each address carries its own name, so a
+// request says which one got through.
+const OUTSIDE = 'https://evil.example/';
+const PIXEL = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+const FETCHES = {
+  'img-src': u => `<img src="${u}">`,
+  'img-no-scheme': u => `<img src="${u.slice(6)}">`,
+  'img-backslash': u => `<img src="/\\${u.slice(8)}">`,
+  'img-newline': u => `<img src="ht&#10;tps://${u.slice(8)}">`,
+  'img-srcset': u => `<img srcset="${u} 1x">`,
+  'img-src-and-srcset': u => `<img src="https://raw.githubusercontent.com/o/r/main/ok.png" srcset="${u} 1x">`,
+  'picture': u => `<picture><source srcset="${u}"><img src="${PIXEL}"></picture>`,
+  'video-src': u => `<video src="${u}" autoplay muted></video>`,
+  'video-poster': u => `<video poster="${u}" controls></video>`,
+  'video-source': u => `<video autoplay muted><source src="${u}"></video>`,
+  'video-track': u => `<video controls src="data:video/mp4;base64,AAAA"><track default src="${u}"></video>`,
+  'audio-src': u => `<audio src="${u}" controls></audio>`,
+  'svg-image': u => `<svg width="20" height="20"><image href="${u}" width="20" height="20"/></svg>`,
+  'svg-image-xlink': u => `<svg width="20" height="20"><image xlink:href="${u}" width="20" height="20"/></svg>`,
+  'svg-image-animated': u => `<svg width="20" height="20"><image href="${PIXEL}" width="20" height="20"><animate attributeName="href" to="${u}" dur="1ms" fill="freeze"/><set attributeName="href" to="${u}"/></image></svg>`,
+  'svg-feimage': u => `<svg width="20" height="20"><filter id="fe"><feImage href="${u}"/></filter><rect width="20" height="20" filter="url(#fe)"/></svg>`,
+  'svg-use': u => `<svg width="20" height="20"><use href="${u}#x"/></svg>`,
+  'svg-fill': u => `<svg width="20" height="20"><rect width="20" height="20" fill="url(${u}#x)"/></svg>`,
+  'svg-fill-escaped': u => `<svg width="20" height="20"><rect width="20" height="20" fill="u\\72l(${u}#x)"/></svg>`,
+  'svg-mask': u => `<svg width="20" height="20"><rect width="20" height="20" mask="url('${u}#x')"/></svg>`,
+  'svg-filter': u => `<svg width="20" height="20"><rect width="20" height="20" filter="url( ${u}#x )"/></svg>`,
+  'table-background': u => `<table background="${u}"><tr><td>x</td></tr></table>`,
+  'td-background': u => `<table><tr><td background="${u}">x</td></tr></table>`,
+  'style-url': u => `<div style="background:url(${u})">x</div>`,
+  'style-variable': u => `<div style="--x:url(${u});background:var(--x)">x</div>`,
+  'style-variable-escaped': u => `<div style="--x:u\\72l(${u});background:var(--x)">x</div>`,
+  'style-fallback': u => `<div style="background:var(--none, url(${u}))">x</div>`,
+  'style-fallback-escaped': u => `<div style="background-image:var(--none, \\75 rl(${u}))">x</div>`,
+  'style-image-set': u => `<p style="background-image:-webkit-image-set('${u}' 1x)">x</p>`,
+  'style-list': u => `<ul style="list-style-image:url(${u})"><li>x</li></ul>`,
+  'sheet-escaped': u => `<style>p{background:\\75rl(${u})}</style><p>x</p>`,
+  'sheet-fallback': u => `<style>p{background:var(--none, url(${u}))}</style><p>x</p>`,
+  'sheet-content': u => `<style>p::before{content:url(${u})}</style><p>x</p>`,
+  'sheet-import': u => `<style>@import "${u}";@font-face{font-family:zz;src:url(${u})}p{font-family:zz}</style><p>x</p>`,
+};
+const fetchPayloads = where => Object.entries(FETCHES).map(([name, build]) => build(`${OUTSIDE}${where}-${name}`));
+const leaked = requests => [...new Set(requests.filter(u => hostOf(u) === 'evil.example').map(u => u.replace(OUTSIDE, '')))];
+// A cell far below the fold is not painted, and an unpainted background is not fetched, so the page is tall enough for all.
+const TALL = { width: 1100, height: 12000 };
+
+test('opening a notebook makes no request to another host, however the file is named', () => run({
+  serviceWorkers: 'block', hash: H, settle: 900, viewport: TALL,
+  raw: u => (/\.ipynb/.test(u) ? { body: nb([
+    ...fetchPayloads('md').map(p => md(`text\n\n${p}\n`)),
+    ...fetchPayloads('html').map(p => code('1', [{ output_type: 'display_data', metadata: {}, data: { 'text/html': [p] } }])),
+  ]) } : { body: '', type: 'image/png' }),
+}, async ({ page, requests }) => {
+  const s = await state(page);
+  const failed = await page.evaluate(() => document.querySelectorAll('.cell-failed, .cell-error').length);
+  assert(s.cells === Object.keys(FETCHES).length * 2 && failed === 0, { ...s, failed }); // a cell that did not render proves nothing
+  assert(!leaked(requests).length, leaked(requests));
+}));
+
+test('a folder README and a saved widget make no request to another host either', async () => {
+  await run({
+    serviceWorkers: 'block', hash: '#/github/o/r/tree/main', settle: 900, viewport: TALL,
+    api: [{ type: 'file', name: 'README.md', path: 'README.md', size: 10, download_url: 'https://raw.githubusercontent.com/o/r/main/README.md' }],
+    raw: u => (/README/.test(u) ? { body: fetchPayloads('readme').map(p => `text\n\n${p}\n`).join('\n'), type: 'text/plain' } : { body: '', type: 'image/png' }),
+  }, async ({ page, requests }) => {
+    assert(await page.evaluate(() => document.querySelectorAll('#readme .img-blocked').length > 3), 'the README did not render');
+    assert(!leaked(requests).length, leaked(requests));
+  });
+  const st = { w: { model_name: 'HTMLModel', state: { value: fetchPayloads('widget').join('\n') } } };
+  await run({
+    serviceWorkers: 'block', hash: H, settle: 900, viewport: TALL,
+    raw: u => (/\.ipynb/.test(u) ? { body: nb([code('w', [{ output_type: 'display_data', metadata: {}, data: { 'application/vnd.jupyter.widget-view+json': { model_id: 'w', version_major: 2, version_minor: 0 } } }])],
+      { widgets: { 'application/vnd.jupyter.widget-state+json': { state: st, version_major: 2, version_minor: 0 } } }) } : { body: '', type: 'image/png' }),
+  }, async ({ page, requests }) => {
+    // The image is offered behind a click here as it is everywhere else, not dropped without a word.
+    assert(await page.evaluate(() => document.querySelectorAll('.widget-html .img-blocked').length > 0), 'a blocked image in a widget is not offered');
+    assert(!leaked(requests).length, leaked(requests));
+  });
+});
+
+test('blocked media names its host and loads nothing until asked', () => run({
+  serviceWorkers: 'block', hash: H, settle: 500,
+  raw: nb([md(`<img src="//evil.example/a.png" alt="chart">\n\n<video controls><source src="${OUTSIDE}b.mp4"></video>\n\n<audio controls src="${OUTSIDE}c.mp3"></audio>`)]),
+  other: () => ({ body: '', type: 'image/png' }),
+}, async ({ page, requests }) => {
+  const r = await page.evaluate(() => [...document.querySelectorAll('.cells .img-blocked')].map(e => ({ tag: e.tagName, text: e.textContent, href: e.getAttribute('href'), referrer: e.getAttribute('referrerpolicy'), target: e.getAttribute('target') })));
+  assert(r.length === 3 && !leaked(requests).length, { r, requests });
+  assert(r[0].tag === 'BUTTON' && r[0].text.startsWith('Image from evil.example'), r);
+  assert(r[1].text === 'Video from evil.example Open' && r[2].text === 'Audio from evil.example Open', r);
+  assert(r[1].href === OUTSIDE + 'b.mp4' && r[1].referrer === 'no-referrer' && r[1].target === '_blank', r);
+  await page.click('.cells button.img-blocked');
+  for (let i = 0; i < 40 && !leaked(requests).length; i++) await page.waitForTimeout(50);
+  assert(leaked(requests).join() === 'a.png', leaked(requests));
+}));
+
+test('a relative image or video is read from the repo, and never asked of this site', async () => {
+  const cells = [
+    md('![one](img/plot-md.png)\n\n<video controls src="img/plot-md.mp4"></video>'),
+    code('1', [{ output_type: 'display_data', metadata: {}, data: { 'text/html': ['<img src="img/plot-html.png"><audio controls><source src="img/plot-html.mp3"></audio>'] } }]),
+  ];
+  const watch = page => { const own = []; page.on('request', r => { if (/plot-/.test(r.url())) own.push(r.url()); }); return own; };
+  await run({
+    serviceWorkers: 'block', hash: '', settle: 200,
+    raw: u => (/\.ipynb/.test(u) ? { body: nb(cells) } : { body: '', type: 'image/png' }),
+  }, async ({ page, base }) => {
+    const seen = watch(page);
+    await page.evaluate(h => { location.hash = h; }, '#/github/o/r/blob/main/dir/t.ipynb');
+    await page.waitForSelector('.cells video');
+    await page.waitForTimeout(500);
+    const srcs = await page.evaluate(() => [...document.querySelectorAll('.cells [src]')].map(e => e.getAttribute('src')));
+    assert(srcs.length === 4 && srcs.every(s => s.startsWith('https://raw.githubusercontent.com/o/r/main/dir/img/plot-')), srcs);
+    assert(!seen.some(u => u.startsWith(base)), seen);
+  });
+  // A file from disk has no repo to read from, so the picture stays missing and its name stays here.
+  await run({ serviceWorkers: 'block', hash: '', settle: 200 }, async ({ page }) => {
+    const seen = watch(page);
+    await page.setInputFiles('input[type="file"]', { name: 'local.ipynb', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(nb(cells))) });
+    await page.waitForSelector('.cells .cell');
+    await page.waitForTimeout(500);
+    assert(!seen.length, seen);
+  });
+});
+
+test('the request guard leaves ordinary notebook content alone', () => run({
+  serviceWorkers: 'block', hash: H, settle: 500,
+  raw: u => (/\.ipynb/.test(u) ? { body: nb([
+    md('![rel](img/plot.png)\n\n<img id="abs" src="https://user-images.githubusercontent.com/1/x.png">\n\n<video controls src="https://user-images.githubusercontent.com/1/x.mp4"></video>\n\n[link](https://example.com/page)'),
+    code('1', [{ output_type: 'display_data', metadata: {}, data: { 'text/html': [
+      '<svg id="pic" width="40" height="40" viewBox="0 0 40 40"><defs><linearGradient id="g0"><stop offset="0" stop-color="red"/></linearGradient><linearGradient id="g1" xlink:href="#g0"/><clipPath id="c1"><rect width="40" height="40"/></clipPath></defs><a xlink:href="https://example.com/svg"><rect width="40" height="40" fill="url(#g1)" clip-path="url(\'#c1\')"/></a></svg>' +
+      '<style>td{color:rgb(1, 2, 3)}</style><table style="--w:2px;border:var(--w) solid red"><tr><td>x</td></tr></table>',
+    ] } }]),
+  ]) } : { body: '', type: 'image/png' }),
+  other: () => ({ body: '', type: 'image/png' }),
+}, async ({ page, requests }) => {
+  const r = await page.evaluate(() => {
+    const rect = document.querySelector('#pic a rect');
+    return {
+      rel: document.querySelector('.cells img[alt="rel"]').src, abs: document.querySelector('#abs').src,
+      video: document.querySelector('.cells video').getAttribute('src'), blocked: document.querySelectorAll('.cells .img-blocked').length,
+      fill: rect.getAttribute('fill'), clip: rect.getAttribute('clip-path'), grad: document.querySelector('#g1').getAttribute('xlink:href'),
+      svgLink: document.querySelector('#pic a').getAttribute('xlink:href'), link: document.querySelector('.cells .prose a').getAttribute('href'),
+      td: getComputedStyle(document.querySelector('.html-out td')).color, border: getComputedStyle(document.querySelector('.html-out table')).borderTopWidth,
+    };
+  });
+  assert(r.rel === 'https://raw.githubusercontent.com/o/r/main/img/plot.png' && /user-images/.test(r.abs) && /x\.mp4$/.test(r.video) && r.blocked === 0, r);
+  assert(r.fill === 'url(#g1)' && r.clip === "url('#c1')" && r.grad === '#g0' && r.svgLink === 'https://example.com/svg' && r.link === 'https://example.com/page', r);
+  assert(r.td === 'rgb(1, 2, 3)' && r.border === '2px', r);
 }));
 
 test('#/url/ rejects data:, javascript: and file: links', async () => {
@@ -682,7 +833,7 @@ test('cell links: button copies a ?cell=N link, and opening it lands on that cel
     assert((await b.getAttribute('aria-label')) === 'Copy link to cell 30', 'label');
     await page.locator('.cell').nth(29).scrollIntoViewIfNeeded();
     await b.click();
-    const url = await page.evaluate(() => navigator.clipboard.readText()).catch(() => null);
+    const url = await readClipboard(page);
     if (url) assert(/^http:\/\/127\.0\.0\.1:\d+\/github\/o\/r\/blob\/(main|[0-9a-f]{40})\/t\.ipynb\?cell=30$/.test(url), url);
   });
   await run({ hash: H + '?cell=30', raw: many, settle: 800 }, async ({ page }) => {
@@ -708,7 +859,7 @@ test('cell links: the copied link names the commit, not the branch', async () =>
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
     await page.locator('.cell').nth(0).locator('.cell-link').click();
     await page.waitForTimeout(500);
-    const url = await page.evaluate(() => navigator.clipboard.readText()).catch(() => null);
+    const url = await readClipboard(page);
     if (url) {
       assert(new RegExp(`/github/o/r/blob/${sha}/t\\.ipynb\\?cell=1$`).test(url), url);
       assert(!/\/blob\/main\//.test(url), 'the cell link still named the branch');

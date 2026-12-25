@@ -26,7 +26,7 @@
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta name="theme-color" content="#2D52CF">
   <meta name="apple-mobile-web-app-title" content="nbview">
-  <link rel="stylesheet" href="assets/css/style.css?v=96a6285e">
+  <link rel="stylesheet" href="assets/css/style.css?v=35ab1257">
   <script src="assets/js/theme.js?v=5331cfe1"></script>
 </head>
 <body class="is-home">
@@ -62,7 +62,7 @@
       <h2>Private repos</h2>
       <div id="oauth-block" hidden>
         <button class="btn primary" id="oauth-btn" type="button">Sign in with GitHub</button>
-        <p class="hint">Signing in grants read access to all your repositories, because a classic sign-in has no per-repository option. For least privilege, use a fine-grained token below instead.</p>
+        <p class="hint">nbview only reads, but GitHub’s classic sign-in has no read-only option: the token it gives this browser can read and write every repository you can. To limit it to reading the repos you pick, use a fine-grained token below instead.</p>
         <p id="oauth-error" class="form-error" role="alert" hidden></p>
       </div>
       <p id="token-stale" class="form-error" role="alert" hidden>GitHub no longer accepts the saved token. Sign in again, or paste a new token below.</p>
@@ -157,6 +157,6 @@
   <script defer src="assets/vendor/purify.min.js?v=c2b28807"></script>
   <script defer src="assets/js/export.js?v=1f6e364b"></script>
   <script defer src="assets/js/diff.js?v=8871e8f7"></script>
-  <script defer src="assets/js/app.js?v=c4d7312d"></script>
+  <script defer src="assets/js/app.js?v=6054773f"></script>
 </body>
 </html>

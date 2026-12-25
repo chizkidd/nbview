@@ -45,7 +45,7 @@ const SPEC = {
 <p>On a deployment with no counter storage configured, the endpoint answers and records nothing.</p>
 
 <h2>Signing in with GitHub</h2>
-<p>Signing in asks GitHub for a token. The one step that touches a server is swapping GitHub’s one-time code for that token; the token is then stored in your browser, not on a server. Signing out revokes it with GitHub.</p>
+<p>Signing in asks GitHub for a token. The one step that touches a server is swapping GitHub’s one-time code for that token; the token is then stored in your browser, not on a server. Signing out revokes it with GitHub. nbview only reads with it, but GitHub’s classic sign-in has no read-only option, so the token itself can also write to your repositories. A fine-grained token with Contents: Read-only cannot.</p>
 
 <h2>Questions, and security reports</h2>
 <p>Security problems: see <a href="/.well-known/security.txt">security.txt</a>. Anything else: open an issue on <a href="https://github.com/chizkidd/nbview/issues">GitHub</a>.</p>

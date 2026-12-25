@@ -436,6 +436,7 @@ body.is-home main { padding-bottom: 1rem; }
   font: 12px var(--nb-mono); color: var(--muted); background: none;
   border: 1px dashed var(--rule); border-radius: 2px; padding: 0.4rem 0.65rem; cursor: pointer;
 }
+.output a.img-blocked, .prose a.img-blocked { color: var(--muted); text-decoration: none; }
 .img-blocked:hover, .img-blocked:focus-visible { border-color: var(--in); }
 .img-blocked:focus-visible { outline: 2px solid var(--in); outline-offset: 1px; }
 .img-blocked-go { color: var(--in); text-decoration: underline dotted; }
