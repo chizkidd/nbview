@@ -29,6 +29,8 @@ export const CSP = [
   "frame-ancestors 'self'",
   "frame-src 'self'",
   "object-src 'none'",
+  "require-trusted-types-for 'script'",
+  'trusted-types nbview nbview-boot dompurify',
 ].join('; ');
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

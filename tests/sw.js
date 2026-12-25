@@ -75,7 +75,8 @@ test('the page is not treated as cacheable when the response is not the app', ()
 
 test('the worker is registered once, from the top page, and not inside embeds', () => {
   assert(/serviceWorker' in navigator/.test(THEME), 'no support check');
-  assert(/navigator\.serviceWorker\.register\('\/sw\.js'\)/.test(THEME), 'wrong worker path: scope would be limited');
+  assert(/var worker = '\/sw\.js';/.test(THEME) && /serviceWorker\.register\(worker\)/.test(THEME), 'wrong worker path: scope would be limited');
+  assert(/createScriptURL: function \(\) \{ return '\/sw\.js'; \}/.test(THEME), 'the boot policy vouches for something other than the worker');
   assert(/window\.top === window\.self/.test(THEME), 'frames must not register it');
   assert(/\^\\\/\(\?:embed\|auth\)/.test(THEME), 'embeds and sign-in pages must not register it');
   assert(!/sw\.js/.test(PAGE), 'registration belongs in theme.js, not in the markup');

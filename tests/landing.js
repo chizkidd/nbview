@@ -216,6 +216,14 @@ function addresses(html) {
     assert(served === site[1].trim(), `the policy these pages send has drifted from _headers:\n      ${served}`);
   });
 
+  test('the chart frame gets the site policy, minus Trusted Types and nothing else', () => {
+    const headers = read('_headers');
+    const [site, frame] = [...headers.matchAll(/^\s*Content-Security-Policy:\s*(.+)$/gm)].map(m => m[1].trim());
+    assert(/require-trusted-types-for 'script'; trusted-types nbview nbview-boot dompurify$/.test(site), 'the site policy no longer turns on Trusted Types');
+    assert(frame === site.replace(/; require-trusted-types-for.*$/, ''), `the two policies in _headers have drifted apart:\n      ${frame}`);
+    assert(/^\/sandbox\/\*\n\s+! Content-Security-Policy\n/m.test(headers), 'the chart frame would be sent both policies');
+  });
+
   test('each page still prints addresses for this test to check', () => {
     let printed = 0;
     for (const p of PAGES) {

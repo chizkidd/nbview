@@ -2,11 +2,18 @@
   # Cloudflare injects an inline JavaScript Detections bootstrap into every HTML response. It is blocked on
   # purpose: it is harmless for this site, which uses nothing under /cdn-cgi/, and allowing it would need
   # 'unsafe-inline' or a per-response nonce, neither of which is worth it for one bot-scoring signal.
-  Content-Security-Policy: default-src 'none'; script-src 'self' https://nbview.org https://static.cloudflareinsights.com; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src * data: blob:; manifest-src 'self'; media-src https://*.githubusercontent.com data: blob:; connect-src https:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; frame-src 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' https://nbview.org https://static.cloudflareinsights.com; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src * data: blob:; manifest-src 'self'; media-src https://*.githubusercontent.com data: blob:; connect-src https:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; frame-src 'self'; object-src 'none'; require-trusted-types-for 'script'; trusted-types nbview nbview-boot dompurify
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   X-Content-Type-Options: nosniff
+
+# The chart frame runs Plotly, which writes HTML from strings, so it keeps the site's policy without Trusted Types. It is
+# sandboxed: a separate origin that cannot reach the page. "!" drops the site-wide header first; without it Cloudflare
+# would send both, and the browser would enforce both.
+/sandbox/*
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self' https://nbview.org https://static.cloudflareinsights.com; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src * data: blob:; manifest-src 'self'; media-src https://*.githubusercontent.com data: blob:; connect-src https:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; frame-src 'self'; object-src 'none'
 
 # Lets exported .html files (opened from disk or another site) load the math and page fonts from here.
 /assets/vendor/katex/fonts/*

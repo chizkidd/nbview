@@ -12,6 +12,14 @@ All notable changes to nbview. Dates are when the release’s last change landed
 - **Signing out reports whether GitHub revoked the token.** `/auth/logout` used to answer success even when GitHub could not be reached.
 - **The sign-in token is no longer placed in the token box.** Only a token you pasted yourself is shown there for editing.
 
+- **A notebook cannot pose as part of the page.** Notebook HTML could reuse the page’s own ids and class names. A notebook could turn off the keyboard shortcuts with an open `<dialog>`, look like nbview’s own Find bar, or make the branch menu’s code send requests to GitHub. Ids from a notebook now carry the `user-content-` prefix GitHub uses, names that belong to the page are set apart, and dialogs, pop-ups, `<template>`, tab order and data attributes are removed. Links, table styles and SVG references inside a notebook still work.
+- **The browser now refuses unchecked HTML.** The site’s policy turns on Trusted Types, so in browsers that support it (Chrome, Edge and recent Safari among them) text can only become HTML through the notebook sanitizer or one small helper that strips anything able to run. The chart frame is exempt because Plotly needs it; it stays sandboxed.
+- **A larger attack collection in the tests.** More than 30 attempts to get a script past the sanitizer run as an HTML output, in Markdown, in a widget and again in the exported `.html` file with its own protection removed. None of them ran, before or after these changes.
+
+### Fixed
+- **An unclosed tag no longer spills into the next cells.** A Markdown cell with an unclosed `<a>`, `<b>` or `<font>` turned the cells after it into part of the link, or bold, or colored.
+- **Links to a place in the notebook work in more cases.** They now find `<a name="...">`, headings whose id is a common word such as `links`, and targets linked from an HTML output, which used to open a new tab.
+
 ### Added
 - **Browser extension for GitHub.** Added a zero-permission Manifest V3 extension in `extension/` (Chrome, Brave, Edge and Firefox 109+) that injects **Open in nbview** on `.ipynb` file pages and **Diff in nbview** on GitHub pull request and branch-compare diffs.
 - **Reusable PR diff GitHub Action.** Added `.github/actions/pr-diff/action.yml` so any repository can automatically post and update a single PR comment with **Diff in nbview** and **View** links for changed `.ipynb` files.
