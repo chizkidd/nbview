@@ -2136,7 +2136,7 @@
           continue;
         }
         d.className = `html-out ${scope}`;
-        guardImages(d);
+        guardMedia(d, ctx);
         d.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
         enhanceTables(d);
         wrap.append(d);
@@ -2290,6 +2290,7 @@
       const d = document.createElement('div');
       d.className = `widget-html html-out ${scope}`;
       d.append(sanitizeFrag(text(st.value), scope));
+      guardMedia(d, ctx);
       d.querySelectorAll('a[href]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
       return row(st.description, d);
     }
@@ -2415,20 +2416,44 @@
   // keeps colors, borders and fonts but loses anything that can position, cover or restyle the page.
   const SAFE_HTML = {
     FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'option', 'optgroup', 'fieldset', 'link', 'meta', 'base'],
-    FORBID_ATTR: ['formaction', 'form', 'ping'],
+    // srcset, poster and background each fetch a file the moment the HTML is shown, and none has a click to wait for.
+    FORBID_ATTR: ['formaction', 'form', 'ping', 'srcset', 'imagesrcset', 'poster', 'background'],
     FORCE_BODY: true, // keep a leading <style> (pandas Styler starts with one) instead of dropping it
   };
   const BAD_PROP = /^(position|z-index|inset(-.*)?|top|left|right|bottom)$/;
   const BAD_VALUE = /url\s*\(|image-set\s*\(|expression\s*\(|@import|javascript:|-moz-binding|behavior\s*:/i;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  // url(#id) points inside the picture. Anything else, a CSS escape included, could name another file.
+  const EXTERNAL_REF = /url\s*\((?!\s*["']?\s*#)|\\|image-set\s*\(/i;
   let scopeSeq = 0;
   let activeScope = '';
 
+  // Whether a src may load as soon as the HTML exists: saved in the notebook, or a full address on a GitHub file host or
+  // this site. Anything else waits, a relative path included, because Safari asks for it before it can be pointed at the repo.
+  function loadsNow(src) {
+    let u;
+    try { u = new URL(src); } catch { return false; }
+    return u.protocol === 'data:' || u.protocol === 'blob:' || u.origin === location.origin || IMG_OK.test(u.hostname);
+  }
+
   const newScope = () => `nbv-s${++scopeSeq}`;
+
+  // The browser keeps the author's own spelling inside var() and custom properties, so u\72l( has to be read as url(.
+  const cssUnescape = v => (v.includes('\\') ? v.replace(/\\(?:([0-9a-f]{1,6})\s?|([\s\S]))/gi, (m, hex, ch) => {
+    if (!hex) return ch;
+    const n = parseInt(hex, 16);
+    return n && n <= 0x10ffff ? String.fromCodePoint(n) : '';
+  }) : v);
+  const badCss = v => BAD_VALUE.test(cssUnescape(v));
 
   function cleanDecls(style) {
     for (const p of [...style]) {
-      if (BAD_PROP.test(p) || BAD_VALUE.test(style.getPropertyValue(p))) style.removeProperty(p);
+      if (BAD_PROP.test(p) || badCss(style.getPropertyValue(p))) style.removeProperty(p);
     }
+    if (!badCss(style.cssText)) return;
+    // A shorthand holding var() reports every longhand as empty, so the loop above cannot see what it carries.
+    for (const p of [...style]) if (!style.getPropertyValue(p)) style.removeProperty(p);
+    if (badCss(style.cssText)) style.cssText = '';
   }
 
   // Keeps plain style rules, filters their declarations, and confines every selector to one cell.
@@ -2454,17 +2479,29 @@
       cleanDecls(node.style);
       if (!node.style.length) node.removeAttribute('style');
     });
-    // An image from a host other than GitHub's is parked in data-nbv-src before the HTML reaches the page. A browser
-    // fetches an img the moment it has a src attribute, so replacing the element afterwards still leaks the request.
+    // Nothing in a notebook may call another host by itself, so every attribute that fetches is checked before the HTML
+    // reaches the page. A browser fetches an img the moment it has a src attribute, so replacing the element afterwards
+    // still leaks the request. An image, audio or video that has to wait is parked in data-nbv-src for guardMedia.
     DOMPurify.addHook('afterSanitizeAttributes', node => {
-      if (!node.tagName || node.tagName !== 'IMG') return;
+      if (!node.tagName) return;
       const src = node.getAttribute('src');
-      if (!src || !/^https?:/i.test(src)) return;   // relative paths are resolved, and then checked, by fixLinks
-      let host;
-      try { host = new URL(src).hostname; } catch { return; }
-      if (IMG_OK.test(host)) return;
-      node.setAttribute('data-nbv-src', src);
-      node.removeAttribute('src');
+      if (src && !loadsNow(src)) {
+        node.setAttribute('data-nbv-src', src);
+        node.removeAttribute('src');
+      }
+      // Outside a link, href is a fetch: an SVG image, filter or gradient pulls in the file it names.
+      if (!/^(?:a|area)$/i.test(node.tagName)) {
+        for (const name of ['href', 'xlink:href']) {
+          const v = node.getAttribute(name);
+          if (v && !/^\s*(?:#|data:)/i.test(v)) node.removeAttribute(name);
+        }
+      }
+      // SVG takes url(...) in plain attributes such as fill, mask and filter. Only a reference into the same picture stays.
+      if (node.namespaceURI === SVG_NS) {
+        for (const a of [...node.attributes]) {
+          if (a.name !== 'style' && EXTERNAL_REF.test(a.value)) node.removeAttribute(a.name);
+        }
+      }
     });
   }
 
@@ -2798,7 +2835,17 @@
   // An image in a notebook calls the server named in its src the moment the page shows it, which hands that server the
   // reader's address and, in the Referer, the notebook they are reading. So every image from any other host is replaced
   // by a button that names the host, and the picture is fetched only if the reader asks for it.
-  function guardImages(el) {
+  // The sanitizer parks every other src in data-nbv-src. A relative path means a file beside the notebook, so it is read
+  // from the repo, or dropped when there is none (a local file): asking this site for it would tell the server its name.
+  function guardMedia(el, ctx) {
+    for (const m of el.querySelectorAll('[data-nbv-src]')) {
+      let u = null;
+      try { u = new URL(m.getAttribute('data-nbv-src'), (ctx && ctx.rawBase) || 'https://repo.invalid/'); } catch { /* not an address */ }
+      m.removeAttribute('data-nbv-src');
+      if (!u || u.hostname === 'repo.invalid' || m.hasAttribute('src')) continue;
+      m.setAttribute(IMG_OK.test(u.hostname) ? 'src' : 'data-nbv-src', u.href);
+    }
+    for (const media of el.querySelectorAll('video,audio')) blockMedia(media);
     for (const img of el.querySelectorAll('img')) {
       if (img.dataset.imgGuard) continue;
       const src = img.getAttribute('src') || img.getAttribute('data-nbv-src');
@@ -2811,6 +2858,31 @@
       if (IMG_OK.test(u.hostname)) { img.loading = 'lazy'; continue; }
       blockImage(img, u);
     }
+  }
+
+  // A blocked video or audio file becomes a link that names the host, so the content does not vanish without a word.
+  // It opens in its own tab: the site's policy only plays media from GitHub or saved inside the notebook.
+  function blockMedia(media) {
+    if (media.hasAttribute('src') || media.querySelector('source[src]')) return;
+    const parked = media.hasAttribute('data-nbv-src') ? media : media.querySelector('source[data-nbv-src]');
+    if (!parked) return;
+    let u;
+    try { u = new URL(parked.getAttribute('data-nbv-src'), location.href); } catch { return; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+    const a = document.createElement('a');
+    a.className = 'img-blocked';
+    a.href = u.href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.referrerPolicy = 'no-referrer';
+    a.title = `Open this file from ${u.host} in a new tab? It will see your IP address.`;
+    const host = document.createElement('span');
+    host.textContent = `${media.tagName === 'VIDEO' ? 'Video' : 'Audio'} from ${u.host}`;
+    const go = document.createElement('span');
+    go.className = 'img-blocked-go';
+    go.textContent = 'Open';
+    a.append(host, ' ', go);
+    media.replaceWith(a);
   }
 
   function blockImage(img, u) {
@@ -2842,12 +2914,7 @@
 
   // Makes relative images and links in markdown point at the right place.
   function fixLinks(el, ctx) {
-    el.querySelectorAll('img[src]').forEach(img => {
-      const src = img.getAttribute('src');
-      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src) || !ctx.rawBase) return;
-      try { img.src = new URL(src, ctx.rawBase).href; } catch { /* leave as is */ }
-    });
-    guardImages(el);
+    guardMedia(el, ctx);
 
     el.querySelectorAll('a[href]').forEach(a => {
       const href = a.getAttribute('href');

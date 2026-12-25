@@ -88,10 +88,13 @@ const useBundledFonts = (css) => {
   else document.addEventListener('DOMContentLoaded', add, { once: true });
 };
 
-// opts: { hash, raw, api, other, viewport, init, settle, timeout, waitFor, scheme }
+// opts: { hash, raw, api, other, viewport, init, settle, timeout, waitFor, scheme, serviceWorkers }
+// serviceWorkers: 'block' is for tests that must see every request. In WebKit a page the worker controls sends its
+// requests past the route below, so stubs go unanswered and a request to another host goes unnoticed: there the worker
+// is blocked unless a test asks for it.
 // raw/api/other: a value (JSON body) or a function(url) returning { status, body, type, abort } or null.
 async function open(opts = {}) {
-  const ctx = await browser.newContext({ viewport: opts.viewport || { width: 1100, height: 800 }, colorScheme: opts.scheme || 'light', acceptDownloads: true });
+  const ctx = await browser.newContext({ viewport: opts.viewport || { width: 1100, height: 800 }, colorScheme: opts.scheme || 'light', acceptDownloads: true, serviceWorkers: opts.serviceWorkers || (process.env.BROWSER === 'webkit' ? 'block' : 'allow') });
   await ctx.addInitScript(useBundledFonts, TEST_FONTS);
   if (opts.init) await ctx.addInitScript(opts.init);
   const requests = [];
@@ -128,6 +131,8 @@ async function open(opts = {}) {
     const headers = { 'access-control-allow-origin': '*', ...(h.headers || {}) };
     // Custom response headers (the rate limit ones) are unreadable to page JS unless the response exposes them, as GitHub does.
     if (h.headers) headers['access-control-expose-headers'] = Object.keys(h.headers).join(', ');
+    // Playwright cannot answer 304 in WebKit; dropping that request fails its own test instead of ending the run.
+    if (h.status === 304 && process.env.BROWSER === 'webkit') return route.abort();
     return route.fulfill({ status: h.status || 200, body: h.status === 304 ? undefined : (h.body === undefined ? '' : h.body), contentType: h.type || 'application/json', headers });
   });
   const page = await ctx.newPage();

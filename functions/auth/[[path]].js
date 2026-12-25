@@ -15,8 +15,9 @@ const AUTHORIZE = 'https://github.com/login/oauth/authorize';
 const TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const API = 'https://api.github.com';
 const COOKIE = 'nbv_oauth';
-// A classic OAuth app has no read-only repo scope. `repo` is the narrowest scope that covers private repositories,
-// which is why the dialog also keeps the fine-grained token path for anyone who wants least privilege.
+// A classic OAuth app has no read-only repo scope. `repo` is the narrowest scope that covers private repositories, and it
+// grants write access too. nbview only ever reads, but the token could do more, which is why the dialog says so and
+// keeps the fine-grained token path for anyone who wants least privilege.
 const SCOPE = 'repo';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

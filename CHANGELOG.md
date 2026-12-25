@@ -4,6 +4,11 @@ All notable changes to nbview. Dates are when the release’s last change landed
 
 ## [Unreleased]
 
+### Security
+- **A notebook can no longer make your browser call another host by itself.** The guard that holds back outside images only looked at a plain `<img src>`, so a notebook could still make the browser call its author’s server, and hand over the reader’s IP address, through `srcset`, `<picture>`, addresses without `https:`, audio and video, video posters, SVG images, filters, fills and masks, table backgrounds, and CSS that hid `url()` behind `var()` or an escape. All of these are now removed or held back before the HTML reaches the page, in notebooks, folder READMEs and saved widgets, and the Content-Security-Policy only plays media from GitHub or from inside the notebook. Audio and video from elsewhere appear as a link that names the host.
+- **Relative images in HTML outputs load from the repo.** They used to be requested from nbview.org, which showed a broken image and told the site a file name out of the notebook. A local file’s relative images are no longer requested at all.
+- **The sign-in dialog says what the token can do.** It described Sign in with GitHub as read access. GitHub’s classic sign-in has no read-only option, so the token can also write; nbview only reads with it. The dialog, the README and the privacy page now say so and point at a fine-grained token as the safer choice.
+
 ### Added
 - **Browser extension for GitHub.** Added a zero-permission Manifest V3 extension in `extension/` (Chrome, Brave, Edge and Firefox 109+) that injects **Open in nbview** on `.ipynb` file pages and **Diff in nbview** on GitHub pull request and branch-compare diffs.
 - **Reusable PR diff GitHub Action.** Added `.github/actions/pr-diff/action.yml` so any repository can automatically post and update a single PR comment with **Diff in nbview** and **View** links for changed `.ipynb` files.
