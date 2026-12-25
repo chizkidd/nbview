@@ -3,7 +3,13 @@
 
 import { render } from './_lib/landing.mjs';
 
-const SPEC = {
+const COMMON = 'Signing in asks GitHub for a token. The one step that touches a server is swapping GitHub’s one-time code for that token; the token is then stored in your browser, not on a server. Signing out revokes it with GitHub.';
+// Each deployment has one kind of sign-in, and the note describes the one it has.
+const READ_ONLY = `<p>${COMMON} The token can only read, only in the repositories you pick on GitHub, and it stops working after eight hours. GitHub also offers a longer-lived token to renew it; nbview throws that one away.</p>
+<p>You can change the repositories, or remove nbview, under <a href="https://github.com/settings/installations">Installed GitHub Apps</a> on GitHub.</p>`;
+const CLASSIC = `<p>${COMMON} nbview only reads with it, but GitHub’s classic sign-in has no read-only option, so the token itself can also write to your repositories. A fine-grained token with Contents: Read-only cannot.</p>`;
+
+const spec = SIGN_IN => ({
   path: '/privacy',
   title: 'Privacy: what nbview stores in your browser | nbview',
   description: 'nbview keeps a GitHub token, your recently opened list and your theme in this browser, sends notebook traffic to GitHub, and records page views without cookies, and counts notebook opens with one word and no identifiers. No accounts, no uploads.',
@@ -45,12 +51,13 @@ const SPEC = {
 <p>On a deployment with no counter storage configured, the endpoint answers and records nothing.</p>
 
 <h2>Signing in with GitHub</h2>
-<p>Signing in asks GitHub for a token. The one step that touches a server is swapping GitHub’s one-time code for that token; the token is then stored in your browser, not on a server. Signing out revokes it with GitHub. nbview only reads with it, but GitHub’s classic sign-in has no read-only option, so the token itself can also write to your repositories. A fine-grained token with Contents: Read-only cannot.</p>
+${SIGN_IN}
 
 <h2>Questions, and security reports</h2>
 <p>Security problems: see <a href="/.well-known/security.txt">security.txt</a>. Anything else: open an issue on <a href="https://github.com/chizkidd/nbview/issues">GitHub</a>.</p>
 
 <p class="doc-foot">Written to be read, not to be survived. <a href="/">Open the viewer</a>, read the two guides on <a href="/view-ipynb-from-github">opening a notebook from GitHub</a> and <a href="/compare-jupyter-notebooks">comparing two notebooks</a>, or see <a href="https://github.com/chizkidd/nbview/blob/main/CHANGELOG.md">what changed</a>.</p>`,
-};
+});
 
-export const onRequest = ({ request, env }) => render(request, env, SPEC);
+export const onRequest = ({ request, env }) =>
+  render(request, env, spec(env.GITHUB_APP_CLIENT_ID && env.GITHUB_APP_CLIENT_SECRET ? READ_ONLY : CLASSIC));

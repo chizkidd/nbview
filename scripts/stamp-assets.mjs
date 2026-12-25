@@ -15,6 +15,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const targets = [
   join(root, 'index.html'),
   join(root, 'functions', 'embed', '[[path]].js'),
+  join(root, 'functions', 'auth', '[[path]].js'),
 ];
 const check = process.argv.includes('--check');
 const REF = /(assets\/(?:css|js|vendor)\/[A-Za-z0-9._-]+\.(?:css|js))(?:\?v=[A-Za-z0-9]+)?/g;

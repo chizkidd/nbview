@@ -510,6 +510,126 @@ test('private repo: a revoked saved token stops claiming it is signed in', () =>
   assert(!note.hidden && note.shown && /no longer accepts/i.test(note.text), note);
 }));
 
+// Signing in through the GitHub App. The dev server has no Functions, so /auth is answered here.
+const INSTALL = 'https://github.com/apps/nbview/installations/new';
+const appSession = left => `(() => {
+  if (localStorage.getItem('seeded')) return;
+  localStorage.setItem('seeded', '1');
+  localStorage.setItem('nbv.token', JSON.stringify('ghu_app_test'));
+  localStorage.setItem('nbv.oauth', 'true');
+  localStorage.setItem('nbv.login', JSON.stringify('me'));
+  localStorage.setItem('nbv.install', JSON.stringify('${INSTALL}'));
+  localStorage.setItem('nbv.exp', String(Date.now() + ${left}));
+})()`;
+const withAuth = async (ctx, { kind = 'app', logout = 204 } = {}) => {
+  const revoked = [];
+  await ctx.route('**/auth/status', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, kind, install: kind === 'app' ? INSTALL : '' }) }));
+  await ctx.route('**/auth/logout', r => { revoked.push(JSON.parse(r.request().postData()).access_token); return r.fulfill({ status: logout, body: '' }); });
+  return revoked;
+};
+const shown = (page, id) => page.evaluate(i => { const el = document.getElementById(i); return Boolean(el) && el.getClientRects().length > 0; }, id);
+const saved = (page, k) => page.evaluate(x => JSON.parse(localStorage.getItem('nbv.' + x)), k);
+
+test('app sign-in: once it has ended, public repos still open and no request carries the dead token', async () => {
+  const sent = [];
+  await run({
+    hash: '#/github/me/pub', init: appSession(-1000), serviceWorkers: 'block',
+    api: (u, req) => { sent.push(req.headers().authorization || ''); return /contents/.test(u) ? { body: [{ name: 'a.ipynb', path: 'a.ipynb', type: 'file', size: 9 }] } : { body: { default_branch: 'main', name: 'pub' } }; },
+  }, async ({ page }) => {
+    await page.waitForSelector('.listing', { timeout: 5000 });
+    assert(sent.length && sent.every(a => !a), sent);
+    assert(await page.textContent('#settings-btn') === 'Sign in again', await page.textContent('#settings-btn'));
+    await page.click('#settings-btn');
+    assert(/sign-in has ended/i.test(await page.textContent('#token-stale')) && await shown(page, 'token-stale'), 'the dialog does not say why');
+    assert(!(await shown(page, 'oauth-repos')), 'repositories offered after the sign-in ended');
+  });
+});
+test('app sign-in: the button changes by itself when the eight hours are up', () => run({
+  hash: '', init: appSession(3000), serviceWorkers: 'block', api: () => ({ body: { login: 'me' } }),
+}, async ({ page }) => {
+  assert(await page.textContent('#settings-btn') === '@me', await page.textContent('#settings-btn'));
+  await page.waitForFunction(() => document.getElementById('settings-btn').textContent === 'Sign in again', null, { timeout: 8000 });
+}));
+test('app sign-in: a private repo that was not picked offers the repository list', () => run({
+  hash: '#/github/me/secret', init: appSession(3600000), serviceWorkers: 'block',
+  api: u => (/\/user$/.test(u) ? { body: { login: 'me' } } : { status: 404, body: { message: 'Not Found' } }),
+}, async ({ page }) => {
+  await page.waitForSelector('.error-box');
+  assert(await page.getAttribute('#err-repos', 'href') === INSTALL, 'no repository link');
+  assert(!(await page.$('#err-token')), 'still asks for a token');
+  assert(/owner’s approval/.test(await page.textContent('.error-box')), await page.textContent('.error-box'));
+}));
+test('app sign-in: the dialog swaps the sign-in button for the repository list', () => run({
+  hash: '', init: appSession(3600000), serviceWorkers: 'block', api: () => ({ body: { login: 'me' } }),
+}, async ({ page, ctx }) => {
+  const revoked = await withAuth(ctx);
+  await page.click('#settings-btn');
+  await page.waitForFunction(() => !document.getElementById('oauth-block').hidden);
+  assert(await shown(page, 'oauth-install') && !(await shown(page, 'oauth-btn')), 'wrong button');
+  assert(await shown(page, 'oauth-hint-app') && !(await shown(page, 'oauth-hint-classic')), 'wrong explanation');
+  assert(await page.inputValue('#token-input') === '', 'the sign-in token is shown for editing');
+  await page.click('#settings button[value="save"]');
+  assert(await saved(page, 'token') === 'ghu_app_test', 'Save with an empty box signed the reader out');
+  await page.click('#settings-btn');
+  await page.click('#settings button[value="clear"]');
+  await page.waitForFunction(() => document.getElementById('settings-btn').textContent === 'Private repos');
+  assert(revoked.join() === 'ghu_app_test', revoked);
+  for (const k of ['token', 'oauth', 'exp', 'install', 'login']) assert(await saved(page, k) === null, k + ' was left behind');
+}));
+test('app sign-in: a first sign-in asks for repositories, and a pasted token clears the end time', () => run({
+  hash: '', serviceWorkers: 'block',
+  api: u => (/installations/.test(u) ? { body: { total_count: 0, installations: [] } } : { body: { login: 'me' } }),
+}, async ({ page, ctx }) => {
+  await withAuth(ctx);
+  await page.evaluate(install => window.postMessage({ type: 'nbv-token', token: 'ghu_fresh', expiresIn: 28800, install }, location.origin), INSTALL);
+  await page.waitForFunction(() => document.getElementById('settings').open, null, { timeout: 5000 });
+  assert(await shown(page, 'oauth-none') && await shown(page, 'oauth-install'), 'no prompt to pick repositories');
+  const left = await saved(page, 'exp') - Date.now();
+  assert(left > 28700000 && left <= 28800000, left);
+  await page.fill('#token-input', 'github_pat_pasted');
+  await page.click('#settings button[value="save"]');
+  await page.waitForFunction(() => document.getElementById('settings-btn').textContent === 'Token saved');
+  assert(await saved(page, 'token') === 'github_pat_pasted' && await saved(page, 'exp') === null && await saved(page, 'oauth') === null, 'the pasted token inherited the sign-in');
+}));
+test('app sign-in: a saved read-and-write token is revoked and replaced by a new sign-in', () => run({
+  hash: '', serviceWorkers: 'block', api: () => ({ body: { login: 'me' } }),
+}, async ({ page, ctx }) => {
+  const seed = () => page.evaluate(() => { localStorage.setItem('nbv.token', '"gho_old"'); localStorage.setItem('nbv.oauth', 'true'); });
+  // GitHub could not revoke it: it stays, so the next visit can try again.
+  const failed = await withAuth(ctx, { logout: 502 });
+  await seed();
+  await page.reload();
+  await page.waitForTimeout(600);
+  assert(failed.join() === 'gho_old' && await saved(page, 'token') === 'gho_old', 'a token that is still alive was forgotten');
+  const done = await withAuth(ctx);
+  await page.reload();
+  await page.waitForFunction(() => document.getElementById('settings-btn').textContent === 'Sign in again', null, { timeout: 5000 });
+  assert(done.join() === 'gho_old' && await saved(page, 'token') === null, done);
+  await page.click('#settings-btn');
+  assert(/now read-only/.test(await page.textContent('#token-stale')), await page.textContent('#token-stale'));
+  assert(await shown(page, 'oauth-btn'), 'no way to sign in again');
+  // With only the older sign-in configured, nothing is revoked.
+  const kept = await withAuth(ctx, { kind: 'oauth' });
+  await page.evaluate(() => localStorage.clear());
+  await seed();
+  await page.reload();
+  await page.waitForTimeout(600);
+  assert(!kept.length && await saved(page, 'token') === 'gho_old', 'the older sign-in lost its token');
+}));
+test('app sign-in: your own list keeps public repos the App was not given', () => run({
+  hash: '#/github/me', init: appSession(3600000), serviceWorkers: 'block',
+  api: u => {
+    const repo = (name, priv, at) => ({ name, full_name: 'me/' + name, private: priv, updated_at: at, owner: { login: 'me' } });
+    if (/\/user\/repos/.test(u)) return { body: [repo('picked', true, '2026-01-02')] };
+    if (/\/users\/me\/repos/.test(u)) return { body: [repo('open', false, '2026-01-03'), repo('older', false, '2026-01-01')] };
+    return { body: { login: 'me' } };
+  },
+}, async ({ page }) => {
+  await page.waitForSelector('.listing');
+  const names = await page.$$eval('.listing .name', els => els.map(e => e.textContent));
+  assert(names.join() === 'open,picked,older', names);
+  assert(await page.getAttribute('#list-repos', 'href') === INSTALL, 'no way to add private repositories');
+}));
 test('private repo: a working saved token still names the account', () => run({
   hash: '', init: signedInInit,
   api: u => (/\/user$/.test(u) ? { body: { login: 'octocat' } } : { body: '{}' }),

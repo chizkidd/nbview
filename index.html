@@ -26,7 +26,7 @@
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta name="theme-color" content="#2D52CF">
   <meta name="apple-mobile-web-app-title" content="nbview">
-  <link rel="stylesheet" href="assets/css/style.css?v=35ab1257">
+  <link rel="stylesheet" href="assets/css/style.css?v=e8977a74">
   <script src="assets/js/theme.js?v=5331cfe1"></script>
 </head>
 <body class="is-home">
@@ -62,11 +62,17 @@
       <h2>Private repos</h2>
       <div id="oauth-block" hidden>
         <button class="btn primary" id="oauth-btn" type="button">Sign in with GitHub</button>
-        <p class="hint">nbview only reads, but GitHub’s classic sign-in has no read-only option: the token it gives this browser can read and write every repository you can. To limit it to reading the repos you pick, use a fine-grained token below instead.</p>
+        <p class="hint" id="oauth-hint-app" hidden>Read-only: nbview can only read the repositories you pick on GitHub, and a sign-in lasts eight hours.</p>
+        <p class="hint" id="oauth-hint-classic" hidden>nbview only reads, but GitHub’s classic sign-in has no read-only option: the token it gives this browser can read and write every repository you can. To limit it to reading the repos you pick, use a fine-grained token below instead.</p>
         <p id="oauth-error" class="form-error" role="alert" hidden></p>
       </div>
+      <div id="oauth-repos" hidden>
+        <p id="oauth-none" hidden>You’re signed in. Now pick the repositories nbview may read.</p>
+        <a class="btn" id="oauth-install" target="_blank" rel="noopener">Choose repositories</a>
+        <p class="hint">Opens GitHub, where you can change the list at any time. For an organization’s repositories, an owner may have to approve it.</p>
+      </div>
       <p id="token-stale" class="form-error" role="alert" hidden>GitHub no longer accepts the saved token. Sign in again, or paste a new token below.</p>
-      <p>To open notebooks from <strong>private repos</strong>, use a <strong>fine-grained token</strong> with <strong>Contents: Read-only</strong> access to those repos. A classic token with no scopes works for public repos and raises the folder-browsing limit.</p>
+      <p>To open notebooks from <strong>private repos</strong> without signing in, use a <strong>fine-grained token</strong> with <strong>Contents: Read-only</strong> access to those repos. A classic token with no scopes works for public repos and raises the folder-browsing limit.</p>
       <p>Folder browsing allows 60 requests an hour without a token and 5,000 with one; opening public notebooks does not use that limit. The token is stored in this browser only and sent only to api.github.com. The <a href="/privacy">privacy page</a> lists everything nbview keeps.</p>
       <p class="hint"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a></p>
       <input id="token-input" type="password" placeholder="github_pat_... or ghp_..." autocomplete="off" spellcheck="false" aria-label="GitHub token">
@@ -157,6 +163,6 @@
   <script defer src="assets/vendor/purify.min.js?v=c2b28807"></script>
   <script defer src="assets/js/export.js?v=1f6e364b"></script>
   <script defer src="assets/js/diff.js?v=8871e8f7"></script>
-  <script defer src="assets/js/app.js?v=6054773f"></script>
+  <script defer src="assets/js/app.js?v=0267f38b"></script>
 </body>
 </html>

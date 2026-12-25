@@ -167,6 +167,122 @@ test('a code GitHub will not exchange offers a retry instead of a dead end', asy
   assert(/nbv-oauth-result" content="[^"]*bad_verification_code/.test(html), 'the reason is not handed to the page that opened the tab');
 });
 
+// The GitHub App sign-in, which wins over the older OAuth app whenever it is configured.
+const APP = { GITHUB_APP_CLIENT_ID: 'app_test', GITHUB_APP_CLIENT_SECRET: 'app_secret', GITHUB_APP_SLUG: 'nbview' };
+const BOTH = { ...ENV, ...APP };
+const loginAs = async (env, cookie) => {
+  const res = await api.onRequest({ request: req('/auth/login', cookie ? { headers: { cookie } } : {}), env });
+  return { url: new URL(res.headers.get('location')), cookie: res.headers.get('set-cookie').split(';')[0] };
+};
+const finish = async (env, { url, cookie }) => api.onRequest({
+  request: req(`/auth/callback?code=c&state=${url.searchParams.get('state')}`, { headers: { cookie } }), env,
+});
+const resultIn = html => JSON.parse(/nbv-oauth-result" content="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+
+test('status says which sign-in is on and where repositories are picked', async () => {
+  const both = await status(BOTH);
+  assert(both.enabled && both.kind === 'app' && both.install === 'https://github.com/apps/nbview/installations/new', both);
+  const old = await status();
+  assert(old.kind === 'oauth' && !old.install, old);
+  assert((await status({ GITHUB_APP_CLIENT_ID: 'x' })).enabled === false, 'an App without its secret');
+  assert((await status({ ...ENV, GITHUB_APP_CLIENT_ID: 'x' })).kind === 'oauth', 'a half-configured App took over');
+  const link = await status({ ...APP, GITHUB_APP_SLUG: 'https://github.com/apps/nbview/' });
+  assert(link.install === both.install, 'the whole public link is not accepted: ' + link.install);
+  const bad = await status({ ...APP, GITHUB_APP_SLUG: 'x/../../evil?' });
+  assert(bad.enabled && bad.install === '', 'an odd slug reached a link: ' + bad.install);
+});
+
+test('the App sign-in asks for no scope and sends a PKCE challenge', async () => {
+  const { url } = await loginAs(BOTH);
+  assert(url.searchParams.get('client_id') === 'app_test', url.href);
+  assert(!url.searchParams.has('scope'), 'a scope was requested: ' + url.searchParams.get('scope'));
+  assert(url.searchParams.get('code_challenge_method') === 'S256', url.href);
+  assert(/^[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('code_challenge') || ''), url.searchParams.get('code_challenge'));
+});
+
+test('the exchange sends the verifier that matches the challenge, with the App credentials', async () => {
+  let body = null;
+  globalThis.fetch = async (url, init) => { body = JSON.parse(init.body); return new Response(JSON.stringify({ access_token: 'ghu_x', expires_in: 28800 })); };
+  const login = await loginAs(BOTH);
+  await finish(BOTH, login);
+  assert(body.client_id === 'app_test' && body.client_secret === 'app_secret', body);
+  assert(/^[A-Za-z0-9_-]{43,128}$/.test(body.code_verifier), body.code_verifier);
+  const want = require('crypto').createHash('sha256').update(body.code_verifier).digest('base64url');
+  assert(want === login.url.searchParams.get('code_challenge'), 'the verifier does not match the challenge');
+  assert(!login.url.href.includes(body.code_verifier) && !login.cookie.includes(body.code_verifier), 'the verifier reached the browser');
+  const other = await loginAs(BOTH);
+  assert(other.url.searchParams.get('code_challenge') !== want, 'two sign-ins share a challenge');
+});
+
+test('the page gets the token and its end time, never the refresh token', async () => {
+  const logged = [];
+  const real = { log: console.log, warn: console.warn, error: console.error };
+  for (const k of Object.keys(real)) console[k] = (...a) => logged.push(a.join(' '));
+  let html;
+  let headers;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ access_token: 'ghu_x', expires_in: 28800, refresh_token: 'ghr_long_lived', refresh_token_expires_in: 15897600 }));
+    const res = await finish(BOTH, await loginAs(BOTH));
+    html = await res.text();
+    headers = JSON.stringify([...res.headers]);
+  } finally { Object.assign(console, real); }
+  assert(!/ghr_|refresh/.test(html + headers + logged.join(' ')), 'the refresh token left the server');
+  const r = resultIn(html);
+  assert(r.token === 'ghu_x' && r.expiresIn === 28800 && r.install === 'https://github.com/apps/nbview/installations/new', r);
+});
+
+test('without a page to hand it to, the callback saves the sign-in and clears the last one', () => {
+  const saved = { 'nbv.stale': 'true', 'nbv.login': '"old"', 'nbv.upgraded': 'true' };
+  let went = '';
+  const result = { token: 'ghu_x', expiresIn: 28800, install: 'https://github.com/apps/nbview/installations/new' };
+  const page = {
+    document: { querySelector: () => ({ getAttribute: () => JSON.stringify(result) }), getElementById: () => ({}) },
+    window: {}, Date, JSON, String,
+    location: { origin: 'https://nbview.org', replace: u => { went = u; } },
+    localStorage: { setItem: (k, v) => { saved[k] = v; }, removeItem: k => { delete saved[k]; } },
+  };
+  require('vm').runInNewContext(fs.readFileSync(path.join(ROOT, 'assets', 'js', 'auth-callback.js'), 'utf8'), page);
+  assert(went === '/#/', went);
+  assert(saved['nbv.token'] === '"ghu_x"' && saved['nbv.oauth'] === 'true' && saved['nbv.fresh'] === 'true', saved);
+  assert(JSON.parse(saved['nbv.install']) === result.install, saved);
+  const left = Number(saved['nbv.exp']) - Date.now();
+  assert(left > 28790000 && left <= 28800000, left);
+  assert(!('nbv.stale' in saved) && !('nbv.login' in saved) && !('nbv.upgraded' in saved), saved);
+});
+
+test('the privacy note describes the sign-in this deployment has', async () => {
+  const { onRequest } = await import(pathToFileURL(path.join(ROOT, 'functions', 'privacy.js')).href);
+  const assets = { fetch: async () => new Response(fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8'), { headers: { 'content-type': 'text/html' } }) };
+  const note = async env => (await onRequest({ request: req('/privacy'), env: { ...env, ASSETS: assets } })).text();
+  const now = await note(BOTH);
+  assert(/stops working after eight hours/.test(now) && !/can also write/.test(now), 'App note');
+  assert(/can also write/.test(await note(ENV)), 'OAuth note');
+});
+
+test('each token is revoked by the app that issued it', async () => {
+  let seen = null;
+  globalThis.fetch = async (url, init) => { seen = { url: String(url), auth: atob(init.headers.authorization.slice(6)) }; return new Response(null, { status: 204 }); };
+  const out = token => api.onRequest({ request: req('/auth/logout', { method: 'POST', body: JSON.stringify({ access_token: token }) }), env: BOTH });
+  assert((await out('gho_old')).status === 204);
+  assert(/\/cid_test\/token$/.test(seen.url) && seen.auth === 'cid_test:secret_test', seen);
+  assert((await out('ghu_new')).status === 204);
+  assert(/\/app_test\/token$/.test(seen.url) && seen.auth === 'app_test:app_secret', seen);
+});
+
+test('logout only reports success when the token is really gone', async () => {
+  const out = env => api.onRequest({ request: req('/auth/logout', { method: 'POST', body: JSON.stringify({ access_token: 'gho_old' }) }), env });
+  for (const [code, want] of [[204, 204], [404, 204], [422, 204], [401, 502], [500, 502]]) {
+    globalThis.fetch = async () => new Response(null, { status: code });
+    const res = await out(BOTH);
+    assert(res.status === want, `GitHub answered ${code}, logout answered ${res.status}`);
+  }
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  assert((await out(BOTH)).status === 502, 'unreachable GitHub was reported as revoked');
+  let called = false;
+  globalThis.fetch = async () => { called = true; return new Response(null, { status: 204 }); };
+  assert((await out(APP)).status === 502 && !called, 'an old token was sent with the App credentials');
+});
+
 (async () => {
   api = await import(pathToFileURL(path.join(ROOT, 'functions', 'auth', '[[path]].js')).href);
   const realFetch = globalThis.fetch;

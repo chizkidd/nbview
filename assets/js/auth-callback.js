@@ -21,7 +21,7 @@
   var opened = false;
   try {
     if (window.opener && !window.opener.closed) {
-      window.opener.postMessage({ type: 'nbv-token', token: result.token }, location.origin);
+      window.opener.postMessage({ type: 'nbv-token', token: result.token, expiresIn: result.expiresIn, install: result.install }, location.origin);
       opened = true;
     }
   } catch (e) { /* opener went away */ }
@@ -35,6 +35,11 @@
   try {
     localStorage.setItem('nbv.token', JSON.stringify(result.token));
     localStorage.setItem('nbv.oauth', 'true');
+    // What the page that opened this tab would have done: replace everything the last sign-in left behind.
+    ['nbv.stale', 'nbv.login', 'nbv.exp', 'nbv.install', 'nbv.upgraded'].forEach(function (k) { localStorage.removeItem(k); });
+    if (result.expiresIn > 0) localStorage.setItem('nbv.exp', JSON.stringify(Date.now() + result.expiresIn * 1000));
+    if (result.install) localStorage.setItem('nbv.install', JSON.stringify(result.install));
+    localStorage.setItem('nbv.fresh', 'true');
   } catch (e) { /* storage unavailable */ }
   if (status) status.textContent = 'Signed in. Returning to nbview…';
   location.replace('/#/');

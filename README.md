@@ -14,7 +14,7 @@ A client-side Jupyter notebook viewer for GitHub repos (public, and private with
 - An image hosted anywhere other than GitHub appears as **Image from example.com** with a **Show** button until it is clicked, so simply opening a notebook cannot make your browser call the author’s server; audio and video from elsewhere become a link that names the host
 - Inspired by nbviewer: Jupyter classic typography, Pygments-style Python colors, upright math, and long equations that wrap instead of running off the page
 - Open notebooks from any direct `.ipynb` URL that allows cross-origin reads, from a Hugging Face Hub, GitLab or Codeberg blob link, from a gist link (including multi-notebook gists with file switcher tabs and pinned gist revisions), or from a local file
-- Open and compare notebooks from **private repos** with a fine-grained GitHub token (Contents: Read-only), or with one-click **Sign in with GitHub** where the site has an OAuth app configured
+- Open and compare notebooks from **private repos** with a fine-grained GitHub token (Contents: Read-only), or with one-click **Sign in with GitHub** where the site has a GitHub App configured
 - nbviewer links work too: paste one into the box, or just change `nbviewer.org` to `nbview.org` in the address bar
 - Shareable URLs, e.g. `nbview.org/github/owner/repo/blob/main/path/to/notebook.ipynb`, `/github/owner/repo`, `/gist/{id}/{file}` and `/compare/github/owner/repo/old...new/path.ipynb` (the `#/...` forms work too), with tailored link-preview cards (file name, cell number, repo/folder or diff summary) when pasted into Slack, Reddit, X and similar, plus a “Copy link” button on every notebook and GitHub diff, a **Copy** button on every code cell, and a `#` button on every cell that copies a link straight to that cell at the commit (`...?cell=12`)
 - A Contents menu built from the notebook’s headings, Find in notebook (press `/`; matches highlight in code, text and outputs, even in very large notebooks, with next and previous), keyboard shortcuts (press `?` or click `?` in the top bar for the list; `j`/`k` step cells or Compare changes), a **Notebook notes** summary when a notebook has errors, out-of-order runs, unexecuted code or heavy outputs, plus hide code, hide outputs, line numbers, wrap long lines, download, open in Binder (standard JupyterLab, so widgets work) or Colab
@@ -39,7 +39,7 @@ nbview is an independent project and is not affiliated with Project Jupyter or n
 - Size limits keep one cell from freezing the tab: notebooks over 10 MB (including local files) ask before opening, outputs over 1 MB sit behind a “Show output” button, code cells over 200 KB are shown without syntax colors, and equations over 4,000 characters or 40 levels of nesting, or beyond the first 2,000 in a notebook, are shown as plain TeX. A cell that fails to render is replaced by a notice with its raw source.
 - Safari is slower than Chrome and Firefox on very large notebooks: about 3x slower for thousands of cells, and a single markdown cell with over 1 MB of text and no spaces or line breaks can freeze the tab for many seconds.
 - Compare’s history list follows the notebook’s current path, which is what GitHub’s commits API reports for a path, so after a rename or move the list starts at the rename and the dialog says so. Comparing across a rename still works: when one side is missing, Compare asks GitHub what was renamed between the two versions and reads the old path, then says which path it followed.
-- Private repos need a token with **Contents: Read** access to them, and with a token saved your own repository list includes them (other people’s lists show public repos only). Create a fine-grained token and select only the repos you want to read; a classic token with no scopes only covers public repos. nbview only ever reads with the token, and it never leaves this browser except to api.github.com. A token from Sign in with GitHub can also write, because GitHub’s classic sign-in has no read-only option, so a fine-grained token is the safer choice. With Sign in with GitHub, the only server-side step is exchanging GitHub’s one-time code for that token; no notebook content is ever sent to it.
+- Private repos need a token with **Contents: Read** access to them, and with a token saved your own repository list includes them (other people’s lists show public repos only). Create a fine-grained token and select only the repos you want to read; a classic token with no scopes only covers public repos. nbview only ever reads with the token, and it never leaves this browser except to api.github.com. Sign in with GitHub is read-only too: it covers only the repos you pick on GitHub and lasts eight hours, after which you sign in again (an organization’s repos may need an owner’s approval). A site still on the older OAuth app gets a token that can also write; its dialog says so. With Sign in with GitHub, the only server-side step is exchanging GitHub’s one-time code for that token; no notebook content is ever sent to it.
 
 ## Privacy
 
@@ -123,12 +123,15 @@ An installed copy runs from `sw.js`: the page, its stamped CSS and JS, and the i
 
 ### Optional: GitHub sign-in
 
-Private repos work with a pasted token out of the box. One-click sign-in needs a GitHub OAuth app, which is configured on the hosting side, not in the repo:
+Private repos work with a pasted token out of the box. One-click sign-in needs a GitHub App, which is configured on the hosting side, not in the repo:
 
-1. Create a GitHub OAuth app with **Authorization callback URL** `https://nbview.org/auth/callback` (for a preview deployment, that deployment’s `/auth/callback`).
-2. Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` as environment variables for the Pages project (`GITHUB_CLIENT_SECRET` as a secret).
+1. Register a GitHub App with the callback URL `https://nbview.org/auth/callback` (for a preview deployment, that deployment’s `/auth/callback`). Keep **Expire user authorization tokens** on, turn the webhook off, and give it one repository permission: **Contents: Read-only**. Let any account install it.
+2. Generate a client secret. No private key is used.
+3. Set these for the Pages project, then redeploy: `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` (as a secret) and `GITHUB_APP_SLUG`, the last part of the App’s public link (`github.com/apps/<slug>`).
 
-The token dialog shows the sign-in button only when `/auth/status` reports that both are set. A classic OAuth app can only ask for the `repo` scope, which is read and write access to every repository the user can reach. nbview only reads, but the token could do more, so the dialog says so and keeps the fine-grained token path for least privilege. `/auth/logout` revokes the token with GitHub when it is removed here.
+The token dialog shows the sign-in button only when `/auth/status` reports a sign-in. The App’s token reads only the repositories the user picks and ends after eight hours; the refresh token GitHub sends with it is dropped on the server. `/auth/logout` revokes the token with GitHub when it is removed here.
+
+The older setup, a GitHub OAuth app with `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`, still works when no App is set, but its token can read and write every repository the user can. When moving to the App, leave both old values in place for a week or two: nbview uses them to revoke the old tokens as people come back. Then delete the OAuth app, which ends the rest.
 
 ### Upkeep
 

@@ -29,6 +29,9 @@ Chores that are easy to forget. There is no build step, so there is little else 
 - Cloudflare: MFA on the account and HSTS on the zone.
 - GitHub: private vulnerability reporting (the link in `security.txt`), secret scanning with push protection, and a ruleset on `main` that blocks force pushes and deletions.
 
+- GitHub App for sign-in (GitHub settings, Developer settings, GitHub Apps): one repository permission, **Contents: Read-only**, with expiring user tokens on. Adding a permission later asks every user to approve it again, so don’t.
+- To change its client secret: generate a new one on the App’s page, update `GITHUB_APP_CLIENT_SECRET` in Cloudflare Pages, redeploy, sign in once to check, then delete the old one. Do it at once if the secret may have leaked. A sign-in under way during the switch fails and has to be started again; people already signed in are not affected.
+
 ## Releasing
 
 1. Move the “Unreleased” entries in `CHANGELOG.md` under a new version heading with the date, and merge. Cite the pull request each entry came from, as `(#104)`, so `npm test` can confirm the commit is an ancestor of the tag and catch an entry filed under the wrong release.
