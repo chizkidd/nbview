@@ -19,7 +19,7 @@ const CSP = [
   'media-src https://*.githubusercontent.com data: blob:',
   'connect-src https:',
   "form-action 'none'",
-  "base-uri 'none'",
+  "base-uri 'self'", // the shell's relative addresses need the <base> below; 'none' would block it and nothing would load
   'frame-ancestors *',
   "frame-src 'self'",
   "object-src 'none'",
