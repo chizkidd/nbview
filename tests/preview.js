@@ -16,6 +16,11 @@ const req = (path, ua = BOT) => new Request('https://nbview.org' + path, { heade
     assert.deepStrictEqual(githubCard(['o', 'r', 'tree', 'main', 'dir']), { title: 'dir in o/r', description: 'Browse notebooks in o/r on GitHub' });
     assert.deepStrictEqual(githubCard(['o', 'r', 'notebooks', 'main']), { title: 'Notebooks in o/r', description: 'Every Jupyter notebook in o/r' });
     assert.deepStrictEqual(compareCard(['github', 'o', 'r', 'v1...v2', 'dir', 'train.ipynb']), { title: 'Compare train (v1 to v2)', description: 'Cell and line diff of train.ipynb in o/r' });
+    assert.deepStrictEqual(compareCard(['github', 'o', 'r', 'pull', '12', 'dir', 'train.ipynb']), { title: 'train: changes in pull request #12', description: 'Cell and line diff of train.ipynb in o/r' });
+    assert.strictEqual(compareCard(['github', 'o', 'r', 'changes', 'main...ana:fix', 'train.ipynb']).title, 'train: changes on ana:fix since main');
+    for (const bad of [['pull'], ['pull', '12'], ['pull', 'x', 'a.ipynb'], ['pull', '0', 'a.ipynb'], ['pull', '1', 'a.txt'], ['pull', '1', '..', 'a.ipynb'], ['changes', 'main', 'a.ipynb'], ['changes', 'main...x']]) {
+      assert.strictEqual(compareCard(['github', 'o', 'r', ...bad]), null, bad.join('/'));
+    }
     assert.strictEqual(compareCard(['github', 'o', 'r', 'a'.repeat(40) + '...' + 'b'.repeat(40), 'nb.ipynb']).title, 'Compare nb (aaaaaaa to bbbbbbb)');
     for (const bad of [
       ['o', 'r', 'blob', 'main', 'a.txt'], ['o', 'r', 'blob', 'main'],

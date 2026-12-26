@@ -297,8 +297,8 @@
       throw noAccess();
     }
     if (res.status === 404) {
-      if (appSignedIn() || signInEnded()) throw new ViewError('Not found', `That repo, branch or folder doesn’t exist, or nbview can’t see it. ${accessHint()}`, { token: true, access: true });
-      throw new ViewError('Not found', "That repo, branch or folder doesn’t exist, or the saved token can’t see it. For a private repo, give the token Contents: Read access.");
+      if (appSignedIn() || signInEnded()) throw new ViewError('Not found', `That repo, branch or folder doesn’t exist, or nbview can’t see it. ${accessHint()}`, { token: true, access: true, status: 404 });
+      throw new ViewError('Not found', "That repo, branch or folder doesn’t exist, or the saved token can’t see it. For a private repo, give the token Contents: Read access.", { status: 404 });
     }
     throw new ViewError(`GitHub returned ${res.status}`, 'The request was refused. Try again in a moment.');
   }
@@ -309,7 +309,7 @@
     : 'If the repository is private, add a GitHub token with Contents: Read access to it.');
 
   const noAccess = () => new ViewError('No access to this repository', appSignedIn() ? accessHint()
-    : 'The saved token cannot read it. Give the token Contents: Read access to this repo.', { token: true, access: true });
+    : 'The saved token cannot read it. Give the token Contents: Read access to this repo.', { token: true, access: true, status: 403 });
 
   // A failed raw or Contents API response, as the error the page should show.
   function ghTextError(r, title, detail, opts) {
@@ -352,9 +352,11 @@
     };
   }
 
+  const FULL_SHA = /^[0-9a-f]{40}$/i;
+
   async function githubText(owner, repo, ref, path, signal) {
     const res = await githubTextDirect(owner, repo, ref, path, signal);
-    if (res.text != null || res.status !== 404 || !path.includes('/')) return res;
+    if (res.text != null || res.status !== 404 || !path.includes('/') || FULL_SHA.test(ref)) return res;
     // A pasted GitHub URL for a branch with "/" (such as feat/cross-gpu-infra) splits into ref="feat" and
     // path="cross-gpu-infra/...". On 404, check cached repo branches for a longer matching ref and retry.
     try {
@@ -3147,7 +3149,10 @@
 
   const compareHash = (owner, repo, base, head, path) =>
     `#/compare/github/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(base)}...${encodeURIComponent(head)}/${enc(path)}`;
-  const shortRef = r => (/^[0-9a-f]{40}$/i.test(r) ? r.slice(0, 7) : r);
+  const pullHash = (owner, repo, number, path) => `#/compare/github/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pull/${number}/${enc(path)}`;
+  const changesHash = (owner, repo, base, head, path) =>
+    `#/compare/github/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/changes/${encodeURIComponent(base)}...${encodeURIComponent(head)}/${enc(path)}`;
+  const shortRef = r => (FULL_SHA.test(r) ? r.slice(0, 7) : r);
 
   function parseCells(text, label) {
     if (text.length > BIG_NB) throw new ViewError('Too large to compare', `${label} is over ${fmtSize(BIG_NB)}. Open it on its own instead.`);
@@ -3165,57 +3170,167 @@
       throw new ViewError("Couldn’t load a version", e && e.name === 'TimeoutError' ? 'The server took too long to answer.' : 'The network request failed. Check your connection and try again.');
     }
     if (r.text == null) {
-      if (r.status === 404) throw ghTextError(r, `Not found at ${shortRef(ref)}`, `The file ${path} doesn’t exist at “${ref}”, or that branch, tag or commit doesn’t exist. ${accessHint()}`, { token: true, access: true });
+      if (r.status === 404) throw ghTextError(r, `Not found at ${shortRef(ref)}`, `The file ${path} doesn’t exist at “${ref}”, or that branch, tag or commit doesn’t exist. ${accessHint()}`, { token: true, access: true, missing: true });
       throw ghTextError(r);
     }
     return parseCells(r.text, shortRef(ref));
   }
 
-  // A notebook renamed between the two refs is still the same notebook, so a missing side is looked up under its
-  // previous name. One extra request, only after a side comes back missing, because only the compare API knows the map.
-  async function renamedBetween(owner, repo, base, head, path) {
-    const cmp = await gh(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`);
-    const files = cmp && Array.isArray(cmp.files) ? cmp.files : [];
-    const hit = files.find(f => f && f.status === 'renamed' && f.filename === path && typeof f.previous_filename === 'string' && f.previous_filename);
-    return hit ? hit.previous_filename : '';
+  // GitHub's own comparison of two versions: the commit where they split, and what changed on `head` since then.
+  const ghCompare = (owner, repo, base, head) =>
+    gh(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`);
+
+  // What happened to `path` between the two versions, from that comparison: renamed, added, removed or nothing known.
+  function fileChange(cmp, path) {
+    const files = (cmp && Array.isArray(cmp.files) ? cmp.files : []).filter(f => f && typeof f.filename === 'string');
+    const moved = files.find(f => f.status === 'renamed' && typeof f.previous_filename === 'string' && f.previous_filename && (f.filename === path || f.previous_filename === path));
+    if (moved) return { status: 'renamed', from: moved.previous_filename, to: moved.filename };
+    const hit = files.find(f => f.filename === path);
+    return { status: hit ? hit.status : '' };
   }
 
-  async function viewCompareGh(owner, repo, base, head, path, id) {
+  // The notebook at both versions. One that is missing at a version is looked up under its other name, which costs a
+  // request only when a side comes back missing. If it was added or deleted in between, that side has no cells.
+  // `cmp` is GitHub's comparison when the caller has it already: both versions are then commits GitHub just named, so
+  // a file that is not there is known to be absent.
+  async function fetchBoth(owner, repo, base, head, path, cmp) {
+    const load = async (ref, p) => {
+      try { return { cells: await fetchCells(owner, repo, ref, p), path: p }; }
+      catch (err) { return { err, path: p }; }
+    };
+    let [a, b] = await Promise.all([load(base, path), load(head, path)]);
+    if (!a.err && !b.err) return { a, b };
+    const known = Boolean(cmp);
+    if (!cmp) { try { cmp = await ghCompare(owner, repo, base, head); } catch { cmp = null; } }
+    const change = fileChange(cmp, path);
+    let note = '';
+    if (change.status === 'renamed') {
+      [a, b] = await Promise.all([a.err ? load(base, change.from) : a, b.err ? load(head, change.to) : b]);
+      if (!a.err && !b.err) note = `Renamed from <code>${esc(change.from)}</code>${change.to === path ? '' : ` to <code>${esc(change.to)}</code>`} between these versions; comparing the same notebook.`;
+    }
+    const missing = side => Boolean(side.err && side.err.opts && side.err.opts.missing);
+    if (missing(a) && !b.err && (known || change.status === 'added')) {
+      a = { cells: [], path, absent: true };
+      note = 'This notebook is new, so every cell counts as added.';
+    } else if (missing(b) && !a.err && (known || change.status === 'removed')) {
+      b = { cells: [], path, absent: true };
+      note = 'This notebook was deleted, so every cell counts as removed.';
+    }
+    if (a.err) throw a.err;
+    if (b.err) throw b.err;
+    return { a, b, note };
+  }
+
+  // `view` is set when the two versions were worked out from a pull request or a pair of branches: the comparison they
+  // came from, and how to name and link what is being shown.
+  async function viewCompareGh(owner, repo, base, head, path, id, view = {}) {
     if (!base || !head || !path) throw new ViewError('Incomplete compare link', 'A compare link needs two versions and a notebook path.');
     showLoading('Fetching both versions');
-    const trySide = async (ref) => {
-      try { return { cells: await fetchCells(owner, repo, ref, path) }; }
-      catch (err) { return { err }; }
-    };
-    const [sideA, sideB] = await Promise.all([trySide(base), trySide(head)]);
-    let note = '';
-    if (sideA.err || sideB.err) {
-      let old = '';
-      try { old = await renamedBetween(owner, repo, base, head, path); } catch { old = ''; }
-      if (old) {
-        let followed = false;
-        for (const [side, ref] of [[sideA, base], [sideB, head]]) {
-          if (!side.err) continue;
-          try { side.cells = await fetchCells(owner, repo, ref, old); side.err = null; followed = true; } catch { /* keep the original error */ }
-        }
-        if (followed) note = `Renamed from <code>${esc(old)}</code> between these versions; comparing the same notebook.`;
-      }
+    const { a, b, note } = await fetchBoth(owner, repo, base, head, path, view.cmp);
+    if (stale(id)) return;
+    const shown = b.absent ? { ref: base, path: a.path } : { ref: head, path: b.path };
+    const name = shown.path.split('/').pop();
+    const notebook = hashFor(owner, repo, 'blob', shown.ref, shown.path);
+    const swap = a.absent || b.absent ? ''
+      : a.path === b.path ? compareHash(owner, repo, head, base, b.path)
+      : compareLinksHash(rawUrl(owner, repo, head, b.path), rawUrl(owner, repo, base, a.path));
+    // Between two branches this page also shows what only `base` gained, as if `head` had undone it.
+    const branches = !view.cmp && !FULL_SHA.test(base) && !FULL_SHA.test(head);
+    renderDiff({
+      note: [view.note, note].filter(Boolean).join(' '),
+      title: name,
+      crumbs: `<a href="#/">Home</a><span class="sep">/</span><a href="${notebook}">${esc(name)}</a><span class="sep">/</span><span aria-current="page">Compare</span>`,
+      labelA: view.labelA || shortRef(base),
+      labelB: view.labelB || shortRef(head),
+      entries: nbvDiff.diffCells(a.cells, b.cells),
+      shareUrl: location.origin + '/' + (view.hash || compareHash(owner, repo, base, head, path)).slice(2),
+      links: (branches ? `<a class="btn" href="${changesHash(owner, repo, base, head, path)}" title="What ${esc(head)} changed, leaving out what changed on ${esc(base)} in the meantime">Only what changed on ${esc(clip(head, 20))}</a>` : '') +
+        (swap ? `<a class="btn" href="${swap}">Swap versions</a>` : '') +
+        `<a class="btn" href="${notebook}">Back to notebook</a>` +
+        (view.link || `<a class="btn" href="https://github.com/${enc(owner)}/${enc(repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}" target="_blank" rel="noopener">Commits on GitHub</a>`),
+    });
+  }
+
+  const splitPoint = cmp => {
+    const sha = cmp && cmp.merge_base_commit && cmp.merge_base_commit.sha;
+    if (!FULL_SHA.test(sha || '')) throw new ViewError('No common starting point', 'GitHub found no commit that both versions share, so there is nothing to compare from.');
+    return sha;
+  };
+
+  // What a pull request changes: its latest commit against the commit where it split from its base branch. Commits of a
+  // pull request from a fork can be read through the repository it was opened on.
+  async function viewComparePull(owner, repo, number, path, id) {
+    if (!path) throw new ViewError('Incomplete compare link', 'A pull request link needs a notebook path.');
+    showLoading('Looking up the pull request');
+    let pr;
+    try { pr = await gh(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`); } catch (err) {
+      const status = err && err.opts && err.opts.status;
+      if (status !== 403 && status !== 404) throw err;
+      if (tokenOf()) return viewPullByCommits(owner, repo, number, path, id);
+      throw new ViewError('Pull request not found', `${owner}/${repo} has no pull request #${number}, or it is private. ${accessHint()}`, { token: true, access: true });
     }
     if (stale(id)) return;
-    if (sideA.err) throw sideA.err;
-    if (sideB.err) throw sideB.err;
-    const a = sideA.cells, b = sideB.cells;
-    const name = path.split('/').pop();
-    renderDiff({
-      note,
-      title: name,
-      crumbs: `<a href="#/">Home</a><span class="sep">/</span><a href="${hashFor(owner, repo, 'blob', head, path)}">${esc(name)}</a><span class="sep">/</span><span aria-current="page">Compare</span>`,
-      labelA: shortRef(base),
-      labelB: shortRef(head),
-      entries: nbvDiff.diffCells(a, b),
-      shareUrl: location.origin + '/' + compareHash(owner, repo, base, head, path).slice(2),
-      links: `<a class="btn" href="${compareHash(owner, repo, head, base, path)}">Swap versions</a>` +
-        `<a class="btn" href="${hashFor(owner, repo, 'blob', head, path)}">Back to notebook</a>` +
+    const from = pr && pr.base, to = pr && pr.head;
+    if (!from || !to || !FULL_SHA.test(to.sha || '')) throw new ViewError('Couldn’t read the pull request', 'GitHub’s answer had no commits in it. Try again in a moment.');
+    // While it is open the base branch keeps moving. Once it is merged that branch contains the pull request, so the
+    // commit GitHub recorded is the one to use.
+    const cmp = await ghCompare(owner, repo, pr.state === 'open' ? from.ref : from.sha, to.sha);
+    if (stale(id)) return;
+    const base = splitPoint(cmp);
+    const fork = !to.repo || !from.repo || to.repo.full_name !== from.repo.full_name;
+    return viewCompareGh(owner, repo, base, to.sha, path, id, {
+      cmp,
+      hash: pullHash(owner, repo, number, path),
+      labelA: `${from.ref} (${shortRef(base)})`,
+      labelB: `${fork && to.label ? to.label : to.ref} (${shortRef(to.sha)})`,
+      note: `What pull request #${number} changes, leaving out anything merged into <code>${esc(from.ref)}</code> since it started.`,
+      link: `<a class="btn" href="https://github.com/${enc(owner)}/${enc(repo)}/pull/${number}" target="_blank" rel="noopener">Pull request on GitHub</a>`,
+    });
+  }
+
+  // A read-only sign-in may read a private repository's contents but not its pull requests. The commits of a pull request
+  // count as contents, so it can still be compared; the branch it targets is unknown and taken to be the default one.
+  async function viewPullByCommits(owner, repo, number, path, id) {
+    let cmp;
+    try { cmp = await ghCompare(owner, repo, 'HEAD', `refs/pull/${number}/head`); } catch (err) {
+      if (!(err && err.opts && err.opts.status === 404)) throw err;
+      throw new ViewError('Pull request not found', `${owner}/${repo} has no pull request #${number}, or nbview can’t see it. ${accessHint()}`, { token: true, access: true });
+    }
+    if (stale(id)) return;
+    const commits = Array.isArray(cmp.commits) ? cmp.commits : [];
+    if (!commits.length || commits.length !== cmp.total_commits) {
+      throw new ViewError('Couldn’t work out this pull request', commits.length
+        ? 'It has more commits than GitHub lists at once, and your sign-in can read the repository’s files but not its pull requests.'
+        : 'It is already merged, and your sign-in can read the repository’s files but not its pull requests, so nbview can’t tell where it started. Compare two commits from the notebook’s page instead.');
+    }
+    const base = splitPoint(cmp), head = commits[commits.length - 1].sha;
+    return viewCompareGh(owner, repo, base, head, path, id, {
+      cmp,
+      hash: pullHash(owner, repo, number, path),
+      labelA: `default branch (${shortRef(base)})`,
+      labelB: `#${number} (${shortRef(head)})`,
+      note: `What pull request #${number} changes since it split from the default branch. Your sign-in can’t read which branch it targets, so if that is another one, this shows more than the pull request does.`,
+      link: `<a class="btn" href="https://github.com/${enc(owner)}/${enc(repo)}/pull/${number}" target="_blank" rel="noopener">Pull request on GitHub</a>`,
+    });
+  }
+
+  // The same for two branches: only what `head` changed since it split from `base`.
+  async function viewCompareChanges(owner, repo, base, head, path, id) {
+    if (!base || !head || !path) throw new ViewError('Incomplete compare link', 'A compare link needs two versions and a notebook path.');
+    showLoading('Finding where the versions split');
+    const cmp = await ghCompare(owner, repo, base, head);
+    if (stale(id)) return;
+    const start = splitPoint(cmp);
+    // The last commit listed is the tip of `head`. Long lists come in pages, and then the name itself is used.
+    const commits = Array.isArray(cmp.commits) ? cmp.commits : [];
+    const last = commits.length && commits.length === cmp.total_commits ? commits[commits.length - 1].sha : cmp.total_commits === 0 ? start : '';
+    return viewCompareGh(owner, repo, start, last || head, path, id, {
+      cmp,
+      hash: changesHash(owner, repo, base, head, path),
+      labelA: `${shortRef(base)} (${shortRef(start)})`,
+      labelB: last && last !== head ? `${shortRef(head)} (${shortRef(last)})` : shortRef(head),
+      note: `What changed on <code>${esc(shortRef(head))}</code> since it split from <code>${esc(shortRef(base))}</code>.`,
+      link: `<a class="btn" href="${compareHash(owner, repo, base, head, path)}">Compare the two as they are now</a>` +
         `<a class="btn" href="https://github.com/${enc(owner)}/${enc(repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}" target="_blank" rel="noopener">Commits on GitHub</a>`,
     });
   }
@@ -3954,6 +4069,13 @@
       if (parts[0] === 'compare') {
         if (!parts[1]) return viewComparePick();
         if (parts[1] === 'links' && parts[2] && parts[3]) return await viewCompareLinks(parts[2], parts[3], id);
+        if (parts[1] === 'github' && parts[2] && parts[3] && parts[4] === 'pull' && /^[1-9]\d{0,9}$/.test(parts[5] || '')) {
+          return await viewComparePull(parts[2], parts[3], parts[5], parts.slice(6).join('/'), id);
+        }
+        if (parts[1] === 'github' && parts[2] && parts[3] && parts[4] === 'changes' && parts[5]) {
+          const [from, ...to] = parts[5].split('...');
+          return await viewCompareChanges(parts[2], parts[3], from, to.join('...'), parts.slice(6).join('/'), id);
+        }
         if (parts[1] === 'github' && parts[2] && parts[3] && parts[4]) {
           const cut = parts[4].indexOf('...');
           return await viewCompareGh(parts[2], parts[3], cut < 0 ? '' : parts[4].slice(0, cut), cut < 0 ? '' : parts[4].slice(cut + 3), parts.slice(5).join('/'), id);

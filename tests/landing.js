@@ -107,7 +107,7 @@ const fragmentLinks = html => [...html.matchAll(/<a\b[^>]*\shref="(#[^"]*)"/g)].
 
 // Substitute the {placeholders} the pages use with values that keep the same shape.
 const SAMPLES = {
-  owner: 'o', repo: 'r', branch: 'main', older: 'main', newer: 'dev', path: 'nb',
+  owner: 'o', repo: 'r', branch: 'main', older: 'main', newer: 'dev', path: 'nb', number: '12',
   'first-notebook-link': 'https%3A%2F%2Fraw.githubusercontent.com%2Fo%2Fr%2Fmain%2Fa.ipynb',
   'second-notebook-link': 'https%3A%2F%2Fraw.githubusercontent.com%2Fo%2Fr%2Fdev%2Fa.ipynb',
 };

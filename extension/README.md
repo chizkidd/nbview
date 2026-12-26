@@ -3,6 +3,7 @@
 Adds one-click **Open in nbview** buttons on GitHub `.ipynb` file pages and **Diff in nbview** buttons on GitHub pull request and branch-compare diffs.
 
 - **Zero permissions, zero tracking:** runs only on `https://github.com/*` and opens links to `https://nbview.org` in a new tab.
+- **Shows what the pull request changes:** the diff starts where the pull request split from its base branch, and pull requests from forks work too.
 - **Works with private repos:** `nbview.org` fetches private notebooks directly in your browser using your saved fine-grained token or GitHub sign-in.
 
 ## Install locally (Chrome, Brave, Edge)

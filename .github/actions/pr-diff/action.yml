@@ -6,20 +6,25 @@ inputs:
     required: false
     default: https://nbview.org
   token:
-    description: GitHub token with pull-requests write permission.
+    description: GitHub token with pull-requests write and contents read permission.
     required: false
     default: ${{ github.token }}
 
+# This is meant to run on pull_request_target, so that it can comment on pull requests from forks. That is safe only
+# because it never checks out, builds or runs anything from the pull request: it reads the list of changed files and
+# writes a comment. Keep it that way, and keep ${{ }} out of the script itself.
 runs:
   using: composite
   steps:
     - uses: actions/github-script@v7
+      env:
+        NBVIEW_BASE_URL: ${{ inputs.base-url }}
       with:
         github-token: ${{ inputs.token }}
         script: |
           const pr = context.payload.pull_request;
           if (!pr) {
-            core.info('Not a pull_request event; skipping.');
+            core.info('Not a pull request event; skipping.');
             return;
           }
           const { owner, repo } = context.repo;
@@ -27,31 +32,76 @@ runs:
             owner,
             repo,
             pull_number: pr.number,
+            per_page: 100,
           });
-          const nbs = files.filter(f => /\.ipynb$/i.test(f.filename) && f.status !== 'removed');
-          if (!nbs.length) return;
+          const nbs = files.filter(f => /\.ipynb$/i.test(f.filename));
 
-          const baseUrl = '${{ inputs.base-url }}'.replace(/\/+$/, '');
-          const base = encodeURIComponent(pr.base.ref);
-          const head = encodeURIComponent(pr.head.ref);
-          const encPath = p => p.split('/').map(encodeURIComponent).join('/');
-          const rows = nbs.map(f => {
-            const p = encPath(f.filename);
-            const diff = `${baseUrl}/compare/github/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${base}...${head}/${p}`;
-            const view = `${baseUrl}/github/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${head}/${p}`;
-            return `- \`${f.filename}\`: [Diff in nbview](${diff}) · [View](${view})`;
-          });
+          // The commit where the pull request split from its base branch. Comparing with the branch itself would also
+          // show everything merged into it since, as if this pull request had undone it.
+          const head = pr.head.sha;
+          let start = '';
+          if (nbs.length) {
+            try {
+              const from = pr.state === 'open' ? pr.base.ref : pr.base.sha;
+              const { data } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${from}...${head}` });
+              start = data.merge_base_commit.sha;
+            } catch (err) {
+              core.info(`Could not look up where the pull request started (${err.message}); nbview will do it when a link is opened.`);
+            }
+          }
+
+          // Commit ids, not branch names: a fork's branch does not exist in this repository, but its commits can be read here.
+          const enc = s => encodeURIComponent(s).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+          const encPath = p => p.split('/').map(enc).join('/');
+          const root = `${(process.env.NBVIEW_BASE_URL || 'https://nbview.org').replace(/\/+$/, '')}`;
+          const slug = `${enc(owner)}/${enc(repo)}`;
+          const view = (sha, path) => `${root}/github/${slug}/blob/${sha}/${encPath(path)}`;
+          const diff = path => (start
+            ? `${root}/compare/github/${slug}/${start}...${head}/${encPath(path)}`
+            : `${root}/compare/github/${slug}/pull/${pr.number}/${encPath(path)}`);
+          // A file name is somebody else's text: fence it with more backticks than it contains.
+          const codeSpan = s => {
+            const text = s.replace(/[\r\n]+/g, ' ');
+            const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) || []).map(r => r.length)) + 1);
+            return text.includes('`') ? `${fence} ${text} ${fence}` : fence + text + fence;
+          };
+          const row = f => {
+            const name = codeSpan(f.filename);
+            if (f.status === 'added' || f.status === 'copied') return `- ${name} (new): [View](${view(head, f.filename)})`;
+            if (f.status === 'removed') return `- ${name} (deleted)${start ? `: [View the old version](${view(start, f.filename)})` : ''}`;
+            const was = f.status === 'renamed' && f.previous_filename ? ` (was ${codeSpan(f.previous_filename)})` : '';
+            return `- ${name}${was}: [Diff in nbview](${diff(f.filename)}) · [View](${view(head, f.filename)})`;
+          };
 
           const marker = '<!-- nbview-pr -->';
-          const body = `${marker}\n### Notebook diffs\n${rows.join('\n')}`;
-          const comments = await github.paginate(github.rest.issues.listComments, {
-            owner,
-            repo,
-            issue_number: pr.number,
-          });
-          const prev = comments.find(c => c.body && c.body.includes(marker));
-          if (prev) {
-            await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
-          } else {
-            await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
+          let body = `${marker}\n### Notebook diffs`;
+          let left = nbs.length;
+          for (const f of nbs) {
+            const line = `\n${row(f)}`;
+            if (body.length + line.length > 60000) break; // GitHub refuses a comment over 65,536 characters
+            body += line;
+            left--;
+          }
+          if (left) body += `\n\nAnd ${left} more.`;
+          if (!nbs.length) body += '\nThis pull request no longer changes any notebooks.';
+
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            // Anyone can write a comment that starts with the marker, so the one a bot wrote comes first.
+            const ours = comments.filter(c => c.body && c.body.startsWith(marker));
+            const prev = ours.find(c => c.user && c.user.type === 'Bot') || ours[0];
+            if (prev) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
+            } else if (nbs.length) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
+            }
+          } catch (err) {
+            if (err.status !== 403) throw err;
+            core.warning('This token may not comment on the pull request, so the notebook links are in the job summary instead. For pull requests from forks, run the workflow on pull_request_target.');
+            await core.summary.addRaw(body, true).write();
           }
