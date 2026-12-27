@@ -17,11 +17,16 @@ All notable changes to nbview. Dates are when the release’s last change landed
 - **A larger attack collection in the tests.** More than 30 attempts to get a script past the sanitizer run as an HTML output, in Markdown, in a widget and again in the exported `.html` file with its own protection removed. None of them ran, before or after these changes.
 
 ### Fixed
+- **Pull request diffs show only what the pull request changes.** The browser extension and the PR Action compared with the base branch as it is now, so everything merged since the pull request started showed up as if it had been undone. On one real pull request that changed a single cell, 125 cells were shown as changed. Both now start from the commit where the pull request split off.
+- **Pull requests from forks work in the extension and the PR Action.** They looked for the fork’s branch in the original repository. The Action’s setup now uses `pull_request_target`, because GitHub does not let a `pull_request` workflow comment on a fork’s pull request. **If you already use the Action, update your workflow file** as its README shows. Where it may not comment, the links go to the job summary.
+- **New and deleted notebooks can be compared.** A notebook that exists on one side only shows every cell as added or removed, instead of an error, and a renamed one is found under either name.
 - **Embedded notebooks load again.** The embed page’s own security policy blocked the `<base>` tag it relies on, so its scripts and fonts were requested from the wrong address and every embed showed an error. The tests now load the real embed page, under its real policy, inside another site’s page.
 - **An unclosed tag no longer spills into the next cells.** A Markdown cell with an unclosed `<a>`, `<b>` or `<font>` turned the cells after it into part of the link, or bold, or colored.
 - **Links to a place in the notebook work in more cases.** They now find `<a name="...">`, headings whose id is a common word such as `links`, and targets linked from an HTML output, which used to open a new tab.
 
 ### Added
+- **Links to a pull request’s changes.** `/compare/github/owner/repo/pull/12/path.ipynb` shows what a pull request changes in a notebook and follows new commits. It costs two GitHub API requests. With a read-only sign-in, which cannot read a private repository’s pull requests, the commits are used instead and the default branch is assumed.
+- **Only what changed on a branch.** When two branches are compared, a button leaves out what changed on the older side in the meantime.
 - **Browser extension for GitHub.** Added a zero-permission Manifest V3 extension in `extension/` (Chrome, Brave, Edge and Firefox 109+) that injects **Open in nbview** on `.ipynb` file pages and **Diff in nbview** on GitHub pull request and branch-compare diffs.
 - **Reusable PR diff GitHub Action.** Added `.github/actions/pr-diff/action.yml` so any repository can automatically post and update a single PR comment with **Diff in nbview** and **View** links for changed `.ipynb` files.
 

@@ -17,7 +17,11 @@ const SPEC = {
 </ol>
 <p>A link can carry the comparison itself, so a review comment or a class note can point at it. The <code>#</code> is part of the address: the viewer routes on it, so a link without one lands on the home page.</p>
 <pre><code>/#/compare/github/{owner}/{repo}/{older}...{newer}/{path}.ipynb
+/#/compare/github/{owner}/{repo}/pull/{number}/{path}.ipynb
 /#/compare/links/{first-notebook-link}/{second-notebook-link}</code></pre>
+
+<h2>Pull requests and branches</h2>
+<p>The <code>pull</code> link shows what a pull request changes in a notebook: its latest commit against the commit where it started. Work merged into the base branch since then is left out, and pull requests from forks work too. For two branches, <strong>Only what changed on</strong> the newer branch, above the diff, does the same.</p>
 
 <h2>Earlier versions, and renamed files</h2>
 <p><strong>Compare</strong> on a GitHub notebook lists that file’s own commits, so the notebook can be diffed against the version from three runs ago without leaving the page. The list is built from the file’s current path, because that is what GitHub’s commits API reports for a path, and a path does not follow a rename: after a notebook is moved or renamed, the list starts at the rename. The versions before it are still in the repository, so open the notebook at its old path and commit, and use the two-notebook comparison with that link on one side and the current notebook on the other.</p>

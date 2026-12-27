@@ -53,19 +53,36 @@ function githubCard(segments, search = '') {
   return null;
 }
 
-// What a /compare/github/owner/repo/base...head/path.ipynb link says about its diff.
+// What a /compare/github/owner/repo/base...head/path.ipynb link says about its diff. A pull request
+// (.../pull/12/path.ipynb) and one side's own changes (.../changes/base...head/path.ipynb) have links of their own.
 function compareCard(segments) {
-  const [kind, owner, repo, spec, ...rest] = segments;
+  const [kind, owner, repo, ...tail] = segments;
+  const mode = tail[0] === 'pull' || tail[0] === 'changes' ? tail.shift() : '';
+  const [spec, ...rest] = tail;
   if (kind !== 'github' || !owner || !repo || !spec || !rest.length) return null;
   const o = safeDecode(owner), r = safeDecode(repo), sp = safeDecode(spec);
   const path = rest.map(safeDecode);
   if (!o || !r || !sp || path.includes(null) || !OWNER.test(o) || !REPO.test(r)) return null;
+  if (path.some(badSegment) || !/\.ipynb$/i.test(path[path.length - 1])) return null;
+  const file = path[path.length - 1];
+  const name = file.replace(/\.ipynb$/i, '');
+  if (mode === 'pull') {
+    if (!/^[1-9]\d{0,9}$/.test(sp)) return null;
+    return {
+      title: clip(`${name}: changes in pull request #${sp}`, 90),
+      description: `Cell and line diff of ${clip(file, 60)} in ${o}/${r}`,
+    };
+  }
   const cut = sp.indexOf('...');
   if (cut <= 0 || cut + 3 >= sp.length) return null;
   const base = sp.slice(0, cut), head = sp.slice(cut + 3);
-  if (!REF_SEG.test(base) || !REF_SEG.test(head) || path.some(badSegment) || !/\.ipynb$/i.test(path[path.length - 1])) return null;
-  const file = path[path.length - 1];
-  const name = file.replace(/\.ipynb$/i, '');
+  if (!REF_SEG.test(base) || !REF_SEG.test(head)) return null;
+  if (mode === 'changes') {
+    return {
+      title: clip(`${name}: changes on ${shortRef(head)} since ${shortRef(base)}`, 90),
+      description: `Cell and line diff of ${clip(file, 60)} in ${o}/${r}`,
+    };
+  }
   return {
     title: clip(`Compare ${name} (${shortRef(base)} to ${shortRef(head)})`, 90),
     description: `Cell and line diff of ${clip(file, 60)} in ${o}/${r}`,

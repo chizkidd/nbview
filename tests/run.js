@@ -1810,6 +1810,156 @@ test('compare: a renamed notebook is followed instead of reported missing', () =
   });
 });
 
+// A repo whose main branch moved on after the pull request started: `start` is the split, `tip` is main now, `head` the
+// latest commit of the pull request, which came from a fork.
+const START = '1'.repeat(40), TIP = '2'.repeat(40), HEAD = '3'.repeat(40);
+const history = {
+  [START]: nb([md('intro'), code('x = 1'), code('y = 1')]),
+  [TIP]: nb([md('intro, rewritten on main'), code('x = 1'), code('y = 1'), code('added on main')]),
+  [HEAD]: nb([md('intro'), code('x = 2'), code('y = 1')]),
+};
+history.main = history[TIP]; history.fix = history[HEAD];
+const rawFrom = (versions, seen = []) => u => {
+  const [, ref, path] = new URL(u).pathname.match(/^\/o\/r\/([^/]+)\/(.+)$/).map(decodeURIComponent);
+  seen.push(`${ref} ${path}`);
+  const v = versions[ref] && (versions[ref].cells ? (path === 'dir/nb.ipynb' && versions[ref]) : versions[ref][path]);
+  return v ? { body: JSON.stringify(v) } : { status: 404, body: 'Not Found', type: 'text/plain' };
+};
+const prInfo = (over = {}) => ({ number: 7, state: 'open', base: { ref: 'main', sha: START, repo: { full_name: 'o/r' } }, head: { ref: 'fix', sha: HEAD, label: 'ana:fix', repo: { full_name: 'ana/r' } }, ...over });
+const cmpInfo = (over = {}) => ({ status: 'diverged', merge_base_commit: { sha: START }, total_commits: 1, commits: [{ sha: HEAD }], files: [{ status: 'modified', filename: 'dir/nb.ipynb' }], ...over });
+const prApi = ({ pull = { body: prInfo() }, compare = { body: cmpInfo() } } = {}) => u => {
+  const p = decodeURIComponent(new URL(u).pathname);
+  return p === '/repos/o/r/pulls/7' ? pull : p.startsWith('/repos/o/r/compare/') ? (typeof compare === 'function' ? compare(p.slice('/repos/o/r/compare/'.length)) : compare) : p === '/user' ? { body: { login: 'me' } } : null;
+};
+const diffPage = page => page.evaluate(() => ({
+  err: (document.querySelector('.error-box h1') || {}).textContent || '',
+  detail: (document.querySelector('.error-box p') || {}).textContent || '',
+  sum: (document.querySelector('#d-summary') || {}).textContent || '',
+  labels: (document.querySelector('.dlabels') || {}).textContent || '',
+  note: (document.querySelector('.nb-head .hint') || {}).textContent || '',
+  links: Object.fromEntries([...document.querySelectorAll('.toolbar a.btn')].map(a => [a.textContent, a.getAttribute('href')])),
+}));
+
+test('compare a pull request: only its own changes, from a fork, after the base branch moved on', async () => {
+  const seen = [];
+  await run({ hash: '#/compare/github/o/r/pull/7/dir/nb.ipynb', raw: rawFrom(history, seen), api: prApi(), waitFor: '.diffview, .error-box', settle: 200 }, async ({ page, requests }) => {
+    const r = await diffPage(page);
+    assert(/^1 modified \(2 unchanged\)/.test(r.sum), r);
+    assert(r.labels === 'main (1111111) to ana:fix (3333333)' && /pull request #7/.test(r.note), r);
+    assert(seen.sort().join() === [`${START} dir/nb.ipynb`, `${HEAD} dir/nb.ipynb`].join(), seen);
+    assert(requests.filter(u => /api\.github\.com/.test(u)).length === 2, requests);
+    assert(requests.some(u => u.endsWith(`/compare/main...${HEAD}`)), 'an open pull request is measured against the branch as it is now');
+    assert(r.links['Swap versions'] === `#/compare/github/o/r/${HEAD}...${START}/dir/nb.ipynb` && r.links['Pull request on GitHub'] === 'https://github.com/o/r/pull/7', r.links);
+    assert(!Object.keys(r.links).some(t => /Only what changed/.test(t)), r.links);
+  });
+  // Once merged, main contains the pull request, so the recorded commit is used.
+  await run({ hash: '#/compare/github/o/r/pull/7/dir/nb.ipynb', raw: rawFrom(history), api: prApi({ pull: { body: prInfo({ state: 'closed' }) } }), waitFor: '.diffview, .error-box' }, async ({ page, requests }) => {
+    assert(/^1 modified/.test((await diffPage(page)).sum) && requests.some(u => u.endsWith(`/compare/${START}...${HEAD}`)), requests);
+  });
+});
+
+test('compare a pull request: new, deleted and renamed notebooks', async () => {
+  const one = nb([code('a'), code('b')]);
+  const go = async (path, versions, files, check) => run({
+    hash: `#/compare/github/o/r/pull/7/${path}`, raw: rawFrom(versions), api: prApi({ compare: { body: cmpInfo({ files }) } }), waitFor: '.diffview, .error-box', settle: 200,
+  }, async ({ page, requests }) => check(await diffPage(page), requests));
+  await go('new.ipynb', { [START]: {}, [HEAD]: { 'new.ipynb': one } }, [{ status: 'added', filename: 'new.ipynb' }], r => {
+    assert(/^2 added \(0 unchanged\)/.test(r.sum) && /This notebook is new/.test(r.note) && !r.links['Swap versions'], r);
+  });
+  await go('sub/gone.ipynb', { [START]: { 'sub/gone.ipynb': one }, [HEAD]: {} }, [{ status: 'removed', filename: 'sub/gone.ipynb' }], (r, requests) => {
+    assert(/^2 removed \(0 unchanged\)/.test(r.sum) && /This notebook was deleted/.test(r.note), r);
+    assert(r.links['Back to notebook'] === `#/github/o/r/blob/${START}/sub/gone.ipynb`, r.links);
+    assert(!requests.some(u => /\/branches/.test(u)), 'a commit id is never half of a branch name');
+  });
+  // GitHub lists at most 300 files, so a new notebook may not be named. At a commit GitHub gave us, a 404 is proof enough.
+  await go('new.ipynb', { [START]: {}, [HEAD]: { 'new.ipynb': one } }, [], r => assert(/^2 added/.test(r.sum), r));
+  // Either name finds a renamed notebook, rather than calling it new or deleted.
+  for (const path of ['new name.ipynb', 'old.ipynb']) {
+    await go(encodeURIComponent(path), { [START]: { 'old.ipynb': one }, [HEAD]: { 'new name.ipynb': one } }, [{ status: 'renamed', filename: 'new name.ipynb', previous_filename: 'old.ipynb' }], r => {
+      assert(/^No differences in cell source/.test(r.sum) && /Renamed from old\.ipynb/.test(r.note) && /#\/compare\/links\//.test(r.links['Swap versions']), r);
+    });
+  }
+  await go('nowhere.ipynb', { [START]: {}, [HEAD]: {} }, [], r => assert(/Not found at/.test(r.err), r));
+  // A version that failed to load for any other reason is an error, not a deletion.
+  await run({ hash: '#/compare/github/o/r/pull/7/dir/nb.ipynb', raw: u => (u.includes(HEAD) ? { status: 500 } : rawFrom(history)(u)), api: prApi(), waitFor: '.diffview, .error-box' }, async ({ page }) => {
+    const r = await diffPage(page);
+    assert(/Request failed \(500\)/.test(r.err) && !r.sum, r);
+  });
+});
+
+test('compare a pull request: missing, over the request limit, and a sign-in that cannot read pull requests', async () => {
+  const hash = '#/compare/github/o/r/pull/7/dir/nb.ipynb', waitFor = '.diffview, .error-box';
+  await run({ hash, raw: rawFrom(history), api: prApi({ pull: { status: 404, body: {} } }), waitFor }, async ({ page, requests }) => {
+    assert(/Pull request not found/.test((await diffPage(page)).err) && !requests.some(u => /\/compare\//.test(u)), requests);
+  });
+  await run({ hash, raw: rawFrom(history), api: prApi({ pull: { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 600) }, body: {} } }), waitFor }, async ({ page }) => {
+    assert(/rate limit/.test((await diffPage(page)).err));
+  });
+  const asked = [];
+  const viaCommits = over => prApi({ pull: { status: 403, body: {} }, compare: spec => { asked.push(spec); return { body: cmpInfo(over) }; } });
+  await run({ hash, init: tokenInit, raw: rawFrom(history), api: viaCommits(), waitFor }, async ({ page }) => {
+    const r = await diffPage(page);
+    assert(asked.join() === 'HEAD...refs/pull/7/head' && /^1 modified \(2 unchanged\)/.test(r.sum) && /can’t read which branch it targets/.test(r.note), { asked, r });
+  });
+  await run({ hash, init: tokenInit, raw: rawFrom(history), api: viaCommits({ status: 'behind', total_commits: 0, commits: [], files: [] }), waitFor }, async ({ page }) => {
+    const r = await diffPage(page);
+    assert(/Couldn’t work out/.test(r.err) && /already merged/.test(r.detail), r);
+  });
+});
+
+test('compare two branches: as they are, or only what one of them changed', () => run({
+  hash: '#/compare/github/o/r/main...fix/dir/nb.ipynb', raw: rawFrom(history), api: prApi(), waitFor: '.diffview, .error-box', settle: 200,
+}, async ({ page, requests }) => {
+  let r = await diffPage(page);
+  assert(/^1 modified, 1 added, 2 removed/.test(r.sum) && !requests.some(u => /api\.github\.com/.test(u)), { r, requests });
+  assert(r.links['Only what changed on fix'] === '#/compare/github/o/r/changes/main...fix/dir/nb.ipynb', r.links);
+  await page.click('text=Only what changed on fix');
+  await page.waitForFunction(() => /^1 modified \(2 unchanged\)/.test((document.querySelector('#d-summary') || {}).textContent || ''), null, { timeout: 5000 });
+  r = await diffPage(page);
+  assert(r.labels === 'main (1111111) to fix (3333333)' && /since it split from main/.test(r.note), r);
+  assert(r.links['Compare the two as they are now'] === '#/compare/github/o/r/main...fix/dir/nb.ipynb', r.links);
+}));
+
+test('compare two branches: a long branch name does not widen the page on a phone', () => {
+  const long = 'a-really-long-branch-name-that-somebody-made-up-for-a-fix';
+  return run({ hash: `#/compare/github/o/r/main...${long}/dir/nb.ipynb`, raw: rawFrom({ ...history, [long]: history.fix }), viewport: { width: 360, height: 740 }, waitFor: '.diffview, .error-box', settle: 200 }, async ({ page }) => {
+    const s = await state(page);
+    assert(!s.err && !s.hscroll, s);
+  });
+});
+
+test('extension: buttons on GitHub pages lead to the right diff', async () => {
+  const script = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js'), 'utf8');
+  const html = '<!doctype html><body><span class="base-ref">main</span><span class="head-ref">ana:fix</span><div class="file-header" data-path="dir/my nb.ipynb"><div class="file-actions"></div></div><div data-file-path="lib.py"></div></body>';
+  const sha = 'a'.repeat(40), shb = 'b'.repeat(40), root = 'https://nbview.org/compare/github/o/r/', file = '/dir/my%20nb.ipynb';
+  const cases = [
+    ['/o/r/pull/7/files', `${root}pull/7${file}`, 'Diff in nbview'],
+    ['/o/r/pull/7/changes', `${root}pull/7${file}`, 'Diff in nbview'],
+    [`/o/r/pull/7/files/${sha}..${shb}`, `${root}${sha}...${shb}${file}`, 'Diff in nbview'],
+    [`/o/r/pull/7/changes/${sha}`, `${root}pull/7${file}`, 'Full PR diff in nbview'],
+    ['/o/r/compare/main...feat/x', `${root}changes/main...feat%2Fx${file}`, 'Diff in nbview'],
+    ['/o/r/compare/main...ana:fix', `${root}changes/main...ana%3Afix${file}`, 'Diff in nbview'],
+    ['/o/r/compare/v1..v2', `${root}v1...v2${file}`, 'Diff in nbview'],
+    ['/o/r/compare/fix', `${root}changes/HEAD...fix${file}`, 'Diff in nbview'],
+    ['/o/r/compare/main..ana:fix', null],
+    ['/o/r/pull/7', null],
+  ];
+  await run({ hash: '#/compare', other: u => (hostOf(u) === 'github.com' ? { body: html, type: 'text/html' } : null) }, async ({ page }) => {
+    for (const [at, href, label] of cases) {
+      await page.goto('https://github.com' + at);
+      await page.evaluate(script);
+      const got = await page.evaluate(() => [...document.querySelectorAll('.nbv-ext-btn')].map(a => [a.getAttribute('href'), a.textContent]));
+      assert(href ? got.length === 1 && got[0][0] === href && got[0][1] === label : !got.length, { at, got });
+    }
+    // GitHub moves between pages without a reload: the button follows, and is not added twice.
+    await page.goto('https://github.com/o/r/pull/7/files');
+    await page.evaluate(script);
+    await page.evaluate(() => { history.pushState({}, '', '/o/r/pull/8/files'); document.body.append(document.createElement('p')); });
+    await page.waitForFunction(() => /pull\/8\//.test(document.querySelector('.nbv-ext-btn').href), null, { timeout: 3000 });
+    assert(await page.evaluate(() => document.querySelectorAll('.nbv-ext-btn').length) === 1, 'duplicate buttons');
+  });
+});
+
 test('compare: a changed plot is shown old against new, with its size', () => {
   const svg = (fill) => `<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"><rect width="4" height="3" fill="${fill}"/></svg>`;
   const withPlot = (fill) => ({
