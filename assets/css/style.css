@@ -712,6 +712,7 @@ html[data-embed] main { padding-top: 0.5rem; }
 .dbadge.added { color: light-dark(#1A7F37, #56D364); }
 .dbadge.removed { color: light-dark(#CF222E, #FF7B72); }
 .dbadge.modified { color: light-dark(#9A6700, #E3B341); }
+.dbadge.moved { color: light-dark(#8250DF, #D2A8FF); }
 .dbadge.same { color: var(--muted); }
 .dline { display: flex; min-width: 0; white-space: pre; }
 .dline .dsign { flex: none; width: 1.6em; text-align: center; user-select: none; color: var(--muted); }

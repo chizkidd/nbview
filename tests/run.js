@@ -1502,6 +1502,101 @@ test('diff engine: identical, added, removed, modified, reordered', () => {
   assert(lines === 'eq:a,del:b,add:B,eq:c,add:d', lines);
 });
 
+const withId = (id, text, type = 'code') => ({ ...dcell(type, text), id });
+// Each entry as "kind old/new", cells numbered from 1, so a wrong partner shows up and not just a wrong count.
+const paired = entries => entries.map(e => `${e.kind} ${e.a ? e.a.index + 1 : '-'}/${e.b ? e.b.index + 1 : '-'}`).join(', ');
+
+test('diff engine: an edited cell is paired with the cell it came from, not with a deleted neighbour', () => {
+  const load = 'import numpy as np\nx = np.zeros(3)', plot = 'import numpy as np\nx = np.zeros(4)\nplot(x)';
+  assert(paired(diff.diffCells([dcell('code', load), dcell('code', plot)], [dcell('code', 'import numpy as np\nx = np.zeros(4)\nplot(x, color="red")')])) === 'removed 1/-, modified 2/1');
+  // Prose that was reworded shares its words but not one whole line. Prose about something else shares neither.
+  const before = '### Indexers\nThese slicing and indexing conventions can be a source of confusion when a series has an explicit integer index.';
+  const after = '### Indexers in short\nIf a series has an explicit integer index, slicing and indexing conventions can be confusing at first.';
+  const other = '### Performance\nEvery vectorized operation avoids the overhead of a Python loop, which is what makes it fast.';
+  assert(paired(diff.diffCells([dcell('markdown', before)], [dcell('markdown', other), dcell('markdown', after)])) === 'added -/1, modified 1/2');
+  assert(paired(diff.diffCells([dcell('markdown', before)], [dcell('markdown', other)])) === 'removed 1/-, added -/1');
+  assert(paired(diff.diffCells([dcell('markdown', '今天我们学习如何读取数据并画图')], [dcell('markdown', '我们今天学习怎样读取数据然后画图')])) === 'modified 1/1', 'text written without spaces');
+  // Cells that share only their blank lines have nothing in common.
+  assert(paired(diff.diffCells([dcell('code', 'alpha()\n\n\n\nbeta()')], [dcell('code', 'gamma[0]\n\n\n\ndelta[1]')])) === 'removed 1/-, added -/1', 'blank lines');
+});
+
+test('diff engine: any number of cells edited in a row stay modified, also after an insertion, and quickly', () => {
+  const cell = (i, kind) => dcell('code', `df_${i} = load("file_${i}.csv")\ndf_${i}.plot(kind="${kind}")\nprint(len(df_${i}))`);
+  const make = (n, kind) => Array.from({ length: n }, (_, i) => cell(i, kind));
+  for (const n of [200, 201, 1000]) assert(diff.summarize(diff.diffCells(make(n, 'bar'), make(n, 'line'))).modified === n, n);
+  const fresh = Array.from({ length: 300 }, (_, i) => dcell('markdown', `Something new, part ${i}`));
+  const t0 = Date.now();
+  const s = diff.summarize(diff.diffCells(make(5000, 'bar'), [...fresh, ...make(5000, 'line')]));
+  assert(s.modified === 5000 && s.added === 300 && !s.removed && Date.now() - t0 < 4000, { s, ms: Date.now() - t0 });
+  const huge = mark => Array.from({ length: 190 }, (_, i) => dcell('code', 'the same line in every cell\n'.repeat(2000) + mark + i));
+  const t1 = Date.now();
+  const h = diff.summarize(diff.diffCells(huge('old '), huge('new ')));
+  assert(h.modified === 190 && Date.now() - t1 < 6000, { h, ms: Date.now() - t1 });
+});
+
+test('diff engine: cell ids find rewritten and moved cells, and ids that cannot be trusted are ignored', () => {
+  const a = [withId('a', 'first = 1'), withId('b', 'old_way()'), withId('c', 'third = 3')];
+  assert(paired(diff.diffCells(a, [a[0], withId('b', 'something entirely different\nfrom scratch'), a[2]])) === 'same 1/1, modified 2/2, same 3/3', 'rewritten in place');
+  const moved = diff.diffCells(a, [a[2], a[0], withId('b', 'old_way(again)')]);
+  assert(paired(moved) === 'moved 3/1, same 1/2, modified 2/3', paired(moved));
+  // Ids given out by position: a cell inserted at the top shifts them all.
+  const words = ['load the data', 'clean the names', 'fit the model', 'plot the result'];
+  const byPlace = list => list.map((t, i) => withId(`cell-${i}`, t));
+  assert(paired(diff.diffCells(byPlace(words), byPlace(['imports go here', ...words]))) === 'added -/1, same 1/2, same 2/3, same 3/4, same 4/5', 'ids by position');
+  // New ids on every save, and one id used twice.
+  assert(paired(diff.diffCells(words.map((t, i) => withId('x' + i, t)), words.map((t, i) => withId('y' + i, t)))) === 'same 1/1, same 2/2, same 3/3, same 4/4', 'new ids');
+  assert(paired(diff.diffCells([withId('d', 'one(1)'), withId('d', 'two[2]')], [withId('d', 'two[2]'), withId('e', 'five{5}')])) === 'removed 1/-, same 2/1, added -/2', 'an id used twice');
+  assert(paired(diff.diffCells([withId('a', 'x = 1')], [withId('a', 'x = 1', 'markdown')])) === 'removed 1/-, added -/1', 'type changed');
+});
+
+test('diff engine: a moved cell is one change, by its text too, unless the text is short or repeated', () => {
+  const cells = ['import pandas as pd', 'df = pd.read_csv("a.csv")', 'df.describe()', 'df.plot(kind="bar")'].map(t => dcell('code', t));
+  const [p, q, r, s] = cells;
+  const d = diff.diffCells(cells, [p, r, s, q]);
+  assert(paired(d) === 'same 1/1, same 3/2, same 4/3, moved 2/4', paired(d));
+  assert(diff.summarize(d).moved === 1 && d[3].lines.every(l => l.t === 'eq'), d[3]);
+  const twice = diff.diffCells([p, q, r, s, q], [p, r, s, q, q]);
+  assert(!diff.summarize(twice).moved, paired(twice));
+});
+
+test('diff engine: every cell of both notebooks is accounted for exactly once, in order', () => {
+  let seed = 11;
+  const pick = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+  const words = ['load', 'plot', 'x', 'df', 'model', 'print(1)', 'plt.show()', '', 'a = 1'];
+  const some = () => ({ ...dcell(pick(4) ? 'code' : 'markdown', Array.from({ length: pick(4) }, () => words[pick(words.length)] + (pick(2) ? ` ${pick(30)}` : '')).join('\n')), id: pick(3) ? 'i' + pick(25) : undefined });
+  const rising = list => list.every((v, i) => !i || list[i - 1] < v);
+  for (let round = 0; round < 1500; round++) {
+    const a = Array.from({ length: pick(14) }, some), b = a.map(c => ({ ...c }));
+    for (let k = pick(7); k > 0; k--) {
+      const at = pick(b.length + 1), what = pick(4);
+      if (what === 0) b.splice(at, 1);
+      else if (what === 1) b.splice(at, 0, some());
+      else if (what === 2 && b[at]) b[at] = { ...b[at], source: [b[at].source[0] + '\nz'] };
+      else { const [m] = b.splice(at, 1); if (m) b.splice(pick(b.length + 1), 0, m); }
+    }
+    const d = diff.diffCells(a, b), left = d.filter(e => e.a).map(e => e.a.index), right = d.filter(e => e.b).map(e => e.b.index);
+    assert(new Set(left).size === a.length && left.length === a.length && right.length === b.length && rising(right) && rising(d.filter(e => e.a && e.kind !== 'moved').map(e => e.a.index)), { a, b, d: paired(d) });
+    assert(diff.diffCells(a, a.map(c => ({ ...c }))).every(e => e.kind === 'same'), { itself: a });
+  }
+});
+
+test('compare: a moved cell is one entry that says where it was, with its edits', () => {
+  const base = [withId('a', 'import pandas as pd'), withId('b', 'df = pd.read_csv("a.csv")\ndf.head()'), withId('c', 'df.describe()'), withId('d', 'df.plot(kind="bar")')];
+  const next = [base[0], base[2], base[3], withId('b', 'df = pd.read_csv("b.csv")\ndf.head()')];
+  return run({ hash: CMP, raw: u => ({ body: JSON.stringify(nb(/\/oldref\//.test(u) ? base : next)) }), settle: 300 }, async ({ page }) => {
+    const r = await page.evaluate(() => ({ sum: document.querySelector('#d-summary').textContent, head: [...document.querySelectorAll('.dcell-head')].map(h => [...h.children].map(c => c.textContent).join('|')), del: document.querySelector('.dline.del .dtext').textContent }));
+    assert(/^1 moved \(3 unchanged\)/.test(r.sum) && r.head.length === 1 && r.head[0] === 'Moved and modified|Code cell|was cell 2, now cell 4' && r.del.includes('a.csv'), r);
+    await page.click('#d-split');
+    await page.click('#d-next');
+    assert(await page.evaluate(() => document.querySelector('#d-pos').textContent === 'Change 1 of 1' && !!document.querySelector('.dcell-moved .dsplit')), 'side by side');
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#d-export-html')]);
+    assert(/Moved and modified/.test(fs.readFileSync(await download.path(), 'utf8')), 'the exported diff lost the moved cell');
+    await page.evaluate(fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8'));
+    const v = await page.evaluate(async () => (await axe.run('.dcell-head', { runOnly: ['wcag2a', 'wcag2aa'] })).violations.map(x => x.id));
+    assert(!v.length, v);
+  });
+});
+
 test('diff engine: changed words are marked only on similar lines', () => {
   const w = diff.diffWords('x = np.arange(10)', 'x = np.arange(20)');
   assert(w.old.filter(p => p.t === 'chg').map(p => p.text).join() === '10' && w.new.filter(p => p.t === 'chg').map(p => p.text).join() === '20', w);
@@ -1911,7 +2006,7 @@ test('compare two branches: as they are, or only what one of them changed', () =
   hash: '#/compare/github/o/r/main...fix/dir/nb.ipynb', raw: rawFrom(history), api: prApi(), waitFor: '.diffview, .error-box', settle: 200,
 }, async ({ page, requests }) => {
   let r = await diffPage(page);
-  assert(/^1 modified, 1 added, 2 removed/.test(r.sum) && !requests.some(u => /api\.github\.com/.test(u)), { r, requests });
+  assert(/^2 modified, 1 removed/.test(r.sum) && !requests.some(u => /api\.github\.com/.test(u)), { r, requests });
   assert(r.links['Only what changed on fix'] === '#/compare/github/o/r/changes/main...fix/dir/nb.ipynb', r.links);
   await page.click('text=Only what changed on fix');
   await page.waitForFunction(() => /^1 modified \(2 unchanged\)/.test((document.querySelector('#d-summary') || {}).textContent || ''), null, { timeout: 5000 });

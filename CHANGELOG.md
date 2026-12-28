@@ -17,6 +17,8 @@ All notable changes to nbview. Dates are when the release’s last change landed
 - **A larger attack collection in the tests.** More than 30 attempts to get a script past the sanitizer run as an HTML output, in Markdown, in a widget and again in the exported `.html` file with its own protection removed. None of them ran, before or after these changes.
 
 ### Fixed
+- **Compare matches the right cells.** An edited cell could be paired with a deleted neighbor, and the wrong cell shown as removed. Cells are now matched by the best fit for the whole stretch. Reworded Markdown is recognized by its words, so a rewritten paragraph is one modified cell more often, and a cell rewritten in place is recognized by its Jupyter cell id.
+- **Long runs of edited cells stay readable.** Past 200 edited cells in a row, all of them turned into removed plus added cells.
 - **Pull request diffs show only what the pull request changes.** The browser extension and the PR Action compared with the base branch as it is now, so everything merged since the pull request started showed up as if it had been undone. On one real pull request that changed a single cell, 125 cells were shown as changed. Both now start from the commit where the pull request split off.
 - **Pull requests from forks work in the extension and the PR Action.** They looked for the fork’s branch in the original repository. The Action’s setup now uses `pull_request_target`, because GitHub does not let a `pull_request` workflow comment on a fork’s pull request. **If you already use the Action, update your workflow file** as its README shows. Where it may not comment, the links go to the job summary.
 - **New and deleted notebooks can be compared.** A notebook that exists on one side only shows every cell as added or removed, instead of an error, and a renamed one is found under either name.
@@ -25,6 +27,7 @@ All notable changes to nbview. Dates are when the release’s last change landed
 - **Links to a place in the notebook work in more cases.** They now find `<a name="...">`, headings whose id is a common word such as `links`, and targets linked from an HTML output, which used to open a new tab.
 
 ### Added
+- **Moved cells.** Compare shows a cell that moved as one entry, with its old and new position and any edits, instead of one removed and one added cell.
 - **Links to a pull request’s changes.** `/compare/github/owner/repo/pull/12/path.ipynb` shows what a pull request changes in a notebook and follows new commits. It costs two GitHub API requests. With a read-only sign-in, which cannot read a private repository’s pull requests, the commits are used instead and the default branch is assumed.
 - **Only what changed on a branch.** When two branches are compared, a button leaves out what changed on the older side in the meantime.
 - **Browser extension for GitHub.** Added a zero-permission Manifest V3 extension in `extension/` (Chrome, Brave, Edge and Firefox 109+) that injects **Open in nbview** on `.ipynb` file pages and **Diff in nbview** on GitHub pull request and branch-compare diffs.
