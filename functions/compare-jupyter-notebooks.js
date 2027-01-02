@@ -28,7 +28,7 @@ const SPEC = {
 
 <h2>What the diff shows</h2>
 <ul>
-  <li>Cells that were added, removed or modified, kept in their original order so the story of the notebook still reads top to bottom.</li>
+  <li>Cells that were added, removed, modified or moved, in the order of the newer notebook, so its story still reads top to bottom. A cell that was rewritten is recognized by its Jupyter cell id where both versions have one, and otherwise by its text.</li>
   <li>Line-level changes inside a modified code cell, rather than the whole cell marked as replaced.</li>
   <li>Changed outputs, once <strong>Show output changes</strong> is pressed. A cell whose code is identical but whose printed result, table, chart or traceback differs then shows up as a change, which is often the only evidence that a run went differently.</li>
   <li>Markdown edits, next to the code edits, in the same view.</li>

@@ -3596,7 +3596,7 @@
     if (text != null) n.textContent = text;
     return n;
   };
-  const KIND_LABEL = { added: 'Added', removed: 'Removed', modified: 'Modified', same: 'Output changed' };
+  const KIND_LABEL = { added: 'Added', removed: 'Removed', modified: 'Modified', moved: 'Moved', same: 'Output changed' };
   const TYPE_LABEL = { code: 'Code cell', markdown: 'Markdown cell', raw: 'Raw cell' };
   const FOLD_AFTER = 8; // equal lines in a row before the middle is folded away
   const FOLD_KEEP = 3;
@@ -3745,7 +3745,7 @@
 
     const isChange = e => e.kind !== 'same' || (state.outputs && e.outputsChanged);
 
-    const sourceLines = e => (e.kind === 'added' ? textLines(e.b.text, 'add') : e.kind === 'removed' ? textLines(e.a.text, 'del') : e.kind === 'modified' ? e.lines : []);
+    const sourceLines = e => (e.kind === 'added' ? textLines(e.b.text, 'add') : e.kind === 'removed' ? textLines(e.a.text, 'del') : e.kind === 'modified' || e.kind === 'moved' ? e.lines : []);
     const outputLinesOf = e => {
       if (e.kind === 'added') return textLines(e.b.outputs, 'add');
       if (e.kind === 'removed') return textLines(e.a.outputs, 'del');
@@ -3919,9 +3919,9 @@
       box.dataset.change = '1';
       box.tabIndex = -1;
       const head = mk('header', 'dcell-head');
-      const badge = e.kind === 'same' ? KIND_LABEL.same : KIND_LABEL[e.kind];
+      const badge = KIND_LABEL[e.kind] + (e.kind === 'moved' && e.a.text !== e.b.text ? ' and modified' : '');
       head.append(mk('span', `dbadge ${e.kind}`, badge), mk('span', 'dtype', TYPE_LABEL[(e.b || e.a).type] || 'Cell'));
-      const where = e.kind === 'added' ? `new cell ${e.b.index + 1}` : e.kind === 'removed' ? `old cell ${e.a.index + 1}` : e.a.index === e.b.index ? `cell ${e.a.index + 1}` : `cell ${e.a.index + 1} to ${e.b.index + 1}`;
+      const where = e.kind === 'added' ? `new cell ${e.b.index + 1}` : e.kind === 'removed' ? `old cell ${e.a.index + 1}` : e.kind === 'moved' ? `was cell ${e.a.index + 1}, now cell ${e.b.index + 1}` : e.a.index === e.b.index ? `cell ${e.a.index + 1}` : `cell ${e.a.index + 1} to ${e.b.index + 1}`;
       head.append(mk('span', 'muted', where));
       box.append(head);
       const src = sourceLines(e);
@@ -3969,6 +3969,7 @@
       document.getElementById('d-outputs').setAttribute('aria-pressed', String(state.outputs));
       const parts = [];
       if (sum.modified) parts.push(`${sum.modified} modified`);
+      if (sum.moved) parts.push(`${sum.moved} moved`);
       if (sum.added) parts.push(`${sum.added} added`);
       if (sum.removed) parts.push(`${sum.removed} removed`);
       let text = parts.length ? parts.join(', ') + ` (${sum.same} unchanged)` : `No differences in cell source (${sum.same} cells)`;
